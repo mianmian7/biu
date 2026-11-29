@@ -198,6 +198,7 @@ enum Cmd {
         source: AudioSource,
         start_secs: f64,
         generation: u64,
+        autoplay: bool,
     },
     Pause,
     Resume,
@@ -321,6 +322,15 @@ impl AudioEngine {
 
     /// Start playing `source` from `start_secs`. Bumps `track_generation`.
     pub fn play(&self, source: AudioSource, start_secs: f64) -> u64 {
+        self.load_track(source, start_secs, true)
+    }
+
+    /// Load `source` from `start_secs` and wait for a resume command.
+    pub fn play_paused(&self, source: AudioSource, start_secs: f64) -> u64 {
+        self.load_track(source, start_secs, false)
+    }
+
+    fn load_track(&self, source: AudioSource, start_secs: f64, autoplay: bool) -> u64 {
         let s = self.shared();
         let generation = s.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&s.error) = None;
@@ -331,6 +341,7 @@ impl AudioEngine {
             source,
             start_secs,
             generation,
+            autoplay,
         });
         generation
     }
@@ -732,13 +743,14 @@ impl Control {
                 source,
                 start_secs,
                 generation,
+                autoplay,
             } => {
                 if generation != self.shared.generation() {
                     return; // superseded by a newer play() still in the queue
                 }
                 self.active_gen = generation;
                 self.source = Some(source);
-                self.start_track(sanitize(start_secs), true);
+                self.start_track(sanitize(start_secs), autoplay);
             }
             Cmd::Pause => self.pause(),
             Cmd::Resume => self.resume(),
@@ -1364,6 +1376,28 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn loads_a_fresh_source_paused_until_resumed() {
+        let e = null_engine();
+        e.play(tone(5.0), 1.0);
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
+        e.stop();
+        let generation = e.play_paused(tone(2.0), 0.0);
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Paused
+        });
+        let snapshot = e.snapshot();
+        assert_eq!(snapshot.track_generation, generation);
+        assert_eq!(snapshot.position_secs, 0.0);
+        assert!((snapshot.duration_secs - 2.0).abs() < 0.01);
+        e.resume();
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
     }
 
     #[test]

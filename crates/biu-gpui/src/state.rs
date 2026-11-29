@@ -19,7 +19,7 @@ use biu_core::updater::{
 };
 use biu_core::{
     AppSettings, FavFolder, LyricsCandidate, LyricsData, MediaPage, PlayMode, TrackItem,
-    TrackSource, UserInfo,
+    TrackSource, UserInfo, VideoInfo,
 };
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -90,6 +90,42 @@ pub enum UpdateState {
     },
     Installing(Box<UpdateInfo>),
     Error(String),
+}
+
+#[derive(Default)]
+struct PlaybackRequest {
+    id: u64,
+    autoplay: Option<bool>,
+}
+
+impl PlaybackRequest {
+    fn begin(&mut self) -> u64 {
+        self.id = self.id.wrapping_add(1);
+        self.autoplay = Some(true);
+        self.id
+    }
+
+    fn invalidate(&mut self) {
+        self.id = self.id.wrapping_add(1);
+        self.autoplay = None;
+    }
+
+    fn finish(&mut self, id: u64) -> Option<bool> {
+        if self.id == id {
+            self.autoplay.take()
+        } else {
+            None
+        }
+    }
+
+    fn set_playing(&mut self, playing: Option<bool>) -> bool {
+        if let Some(autoplay) = self.autoplay.as_mut() {
+            *autoplay = playing.unwrap_or(!*autoplay);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Shared background services (pure Rust, zero UI coupling).
@@ -199,7 +235,7 @@ pub struct AppState {
     pub current_video_pages: Vec<MediaPage>,
     pub current_audio_badge: Option<String>,
     pub current_track_liked: bool,
-    pub resolve_request_id: u64,
+    playback_request: PlaybackRequest,
     pub audio_generation: u64,
     pub active_prepared: Option<PreparedAudio>,
     active_resolve_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -223,16 +259,19 @@ impl AppState {
         let mut queue = PlayQueue::default();
         if let Ok(val) = services.store.read("play-queue") {
             if let Some(items_val) = val.get("items")
-                && let Ok(items) = serde_json::from_value::<Vec<TrackItem>>(items_val.clone()) {
-                    let start = val.get("currentIndex").and_then(|v| v.as_u64()).map(|v| v as usize);
-                    if !items.is_empty() {
-                        queue.set_queue(items, start.unwrap_or(0));
-                    }
-                }
+                && let Ok(items) = serde_json::from_value::<Vec<TrackItem>>(items_val.clone())
+            {
+                let start = val.get("currentIndex").and_then(|v| v.as_u64());
+                queue.set_queue(items, start.unwrap_or(0) as usize);
+            }
+            if let Some(id) = val.get("nextId").and_then(|v| v.as_str()) {
+                queue.set_next_id(id);
+            }
             if let Some(mode_val) = val.get("mode")
-                && let Ok(mode) = serde_json::from_value::<PlayMode>(mode_val.clone()) {
-                    queue.set_mode(mode);
-                }
+                && let Ok(mode) = serde_json::from_value::<PlayMode>(mode_val.clone())
+            {
+                queue.set_mode(mode);
+            }
         }
 
         let state = Self {
@@ -265,7 +304,7 @@ impl AppState {
             current_video_pages: Vec::new(),
             current_audio_badge: None,
             current_track_liked: false,
-            resolve_request_id: 0,
+            playback_request: PlaybackRequest::default(),
             audio_generation: 0,
             active_prepared: None,
             active_resolve_cancel: None,
@@ -498,6 +537,7 @@ impl AppState {
         let val = serde_json::json!({
             "items": self.queue.items(),
             "currentIndex": self.queue.current_index(),
+            "nextId": self.queue.next_id(),
             "mode": self.queue.mode(),
         });
         let _ = self.services.store.write("play-queue", val);
@@ -646,7 +686,7 @@ impl AppState {
     }
 
     pub fn play_track(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        self.queue.play_or_insert(track.clone());
+        let track = self.queue.play_or_insert(track).clone();
         self.persist_queue();
         self.start_playback_for_track(track, cx);
     }
@@ -710,23 +750,33 @@ impl AppState {
     }
 
     fn invalidate_active_playback(&mut self) {
-        self.cancel_active_resolve();
-        self.resolve_request_id = self.resolve_request_id.wrapping_add(1);
-        self.audio_generation = 0;
-        self.services.audio.stop();
-        if let Some(prev) = self.active_prepared.take() {
-            prev.abort();
-        }
-        self.snapshot = self.services.audio.snapshot();
-        self.current_track_audio_path = None;
-        self.services.media_controls.set_stopped();
-        self.last_mc_state = Some(PlaybackState::Stopped);
+        self.stop_playback();
         self.lyrics = LyricsData::default();
         self.lyrics_offset_secs = 0.0;
         self.lyrics_loading = false;
         self.current_video_pages.clear();
         self.current_audio_badge = None;
         self.current_track_liked = false;
+    }
+
+    fn stop_playback(&mut self) {
+        self.playback_request.invalidate();
+        self.stop_audio();
+        self.refresh_playback_snapshot();
+        self.lyrics_loading = false;
+        self.services.media_controls.set_stopped();
+        self.last_mc_state = Some(PlaybackState::Stopped);
+    }
+
+    fn stop_audio(&mut self) {
+        // Stop the consumer before aborting its streaming cache fill.
+        self.cancel_active_resolve();
+        self.audio_generation = 0;
+        self.services.audio.stop();
+        if let Some(prev) = self.active_prepared.take() {
+            prev.abort();
+        }
+        self.current_track_audio_path = None;
     }
 
     pub fn dismiss_update_banner(&mut self, cx: &mut Context<Self>) {
@@ -1104,14 +1154,30 @@ impl AppState {
     }
 
     pub fn toggle_play(&mut self, cx: &mut Context<Self>) {
-        if self.snapshot.state == PlaybackState::Idle
-            && let Some(track) = self.queue.current().cloned()
-        {
-            self.start_playback_for_track(track, cx);
+        self.set_playing(None, cx);
+    }
+
+    fn set_playing(&mut self, playing: Option<bool>, cx: &mut Context<Self>) {
+        if self.playback_request.set_playing(playing) {
+            self.refresh_playback_snapshot();
+            self.notify_ui(cx);
             return;
         }
-        self.services.audio.toggle_play();
-        self.snapshot = self.services.audio.snapshot();
+        if playing != Some(false)
+            && (self.audio_generation == 0
+                || self.services.audio.snapshot().state == PlaybackState::Error)
+        {
+            if let Some(track) = self.queue.current().cloned() {
+                self.start_playback_for_track(track, cx);
+            }
+            return;
+        }
+        match playing {
+            Some(true) => self.services.audio.resume(),
+            Some(false) => self.services.audio.pause(),
+            None => self.services.audio.toggle_play(),
+        }
+        self.refresh_playback_snapshot();
         self.notify_ui(cx);
     }
 
@@ -1120,7 +1186,7 @@ impl AppState {
             self.persist_queue();
             self.start_playback_for_track(track, cx);
         } else {
-            self.services.audio.stop();
+            self.stop_playback();
             self.notify_ui(cx);
         }
     }
@@ -1135,7 +1201,7 @@ impl AppState {
     pub fn seek(&mut self, secs: f64, cx: &mut Context<Self>) {
         let target = secs.max(0.0);
         self.services.audio.seek(target);
-        self.snapshot = self.services.audio.snapshot();
+        self.refresh_playback_snapshot();
         let playing = self.snapshot.state == PlaybackState::Playing;
         self.services.media_controls.set_playback(playing, target);
         self.notify_playback(cx);
@@ -1143,7 +1209,7 @@ impl AppState {
 
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.services.audio.set_volume(volume.clamp(0.0, 1.0));
-        self.snapshot = self.services.audio.snapshot();
+        self.refresh_playback_snapshot();
         self.notify_playback(cx);
     }
 
@@ -1154,13 +1220,13 @@ impl AppState {
 
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
         self.services.audio.set_muted(!self.snapshot.muted);
-        self.snapshot = self.services.audio.snapshot();
+        self.refresh_playback_snapshot();
         self.notify_playback(cx);
     }
 
     pub fn set_rate(&mut self, rate: f32, cx: &mut Context<Self>) {
         self.services.audio.set_rate(rate.clamp(0.5, 2.0));
-        self.snapshot = self.services.audio.snapshot();
+        self.refresh_playback_snapshot();
         self.notify_playback(cx);
     }
 
@@ -1184,32 +1250,18 @@ impl AppState {
     }
 
     pub fn start_playback_for_track(&mut self, track: TrackItem, cx: &mut Context<Self>) {
-        // Cancel any in-flight URL resolution and stop the previous audio stream BEFORE
-        // aborting the previous cache fill so stale streams never starve permits or emit
-        // spurious "streaming download aborted" errors.
-        self.cancel_active_resolve();
-        self.audio_generation = 0;
-        self.services.audio.stop();
-        if let Some(prev) = self.active_prepared.take() {
-            prev.abort();
-        }
-        self.snapshot = self.services.audio.snapshot();
-        self.resolve_request_id = self.resolve_request_id.wrapping_add(1);
-        let req_id = self.resolve_request_id;
-        self.current_track_audio_path = None;
+        self.stop_audio();
+        let req_id = self.playback_request.begin();
+        self.refresh_playback_snapshot();
         self.last_reported_heartbeat_track = None;
         self.lyrics = LyricsData::default();
         self.lyrics_offset_secs = 0.0;
         self.lyrics_loading = true;
         self.current_audio_badge = None;
         self.current_track_liked = false;
-        let keep_pages = matches!(
-            &track.source,
-            TrackSource::BiliVideo { bvid, .. }
-                if !self.current_video_pages.is_empty()
-                    && self.queue.items().iter().any(|t| matches!(&t.source, TrackSource::BiliVideo { bvid: b, .. } if b == bvid))
-        );
-        if !keep_pages {
+        if !matches!(&track.source, TrackSource::BiliVideo { cid, .. }
+            if *cid > 0 && self.current_video_pages.iter().any(|page| page.cid == *cid))
+        {
             self.current_video_pages.clear();
         }
 
@@ -1222,10 +1274,14 @@ impl AppState {
             }
         }
 
-        self.load_lyrics_for_track(&track, req_id, false, cx);
+        let needs_video = matches!(track.source, TrackSource::BiliVideo { cid: 0, .. });
+        if !needs_video {
+            self.load_lyrics_for_track(&track, req_id, false, cx);
+        }
 
         if let TrackSource::BiliVideo { ref bvid, .. } = track.source
             && !bvid.is_empty()
+            && (!needs_video || self.user.is_some())
         {
             let services_meta = self.services.clone();
             let bvid_owned = bvid.clone();
@@ -1237,7 +1293,11 @@ impl AppState {
                         let bili = services_meta.bili.clone();
                         let bvid = bvid_owned.clone();
                         async move {
-                            let pages = bili.get_video_pagelist(&bvid).await.ok();
+                            let pages = if needs_video {
+                                None
+                            } else {
+                                bili.get_video_pagelist(&bvid).await.ok()
+                            };
                             let liked = if logged_in {
                                 bili.archive_has_like(&bvid).await.unwrap_or(false)
                             } else {
@@ -1249,7 +1309,7 @@ impl AppState {
                     .await;
                 if let Ok((pages, liked)) = res {
                     let _ = this.update(cx, |state, cx| {
-                        if state.resolve_request_id != req_id {
+                        if state.playback_request.id != req_id {
                             return;
                         }
                         if let Some(pages) = pages {
@@ -1267,11 +1327,23 @@ impl AppState {
         let quality = self.settings.audio_quality;
         let report_history = self.settings.report_play_history;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (video_tx, video_rx) = tokio::sync::oneshot::channel();
         let resolve_handle = services.rt.spawn({
             let services = services.clone();
             let track = track.clone();
             let cancel = cancel.clone();
             async move {
+                let track = if let TrackSource::BiliVideo { bvid, cid: 0, .. } = &track.source {
+                    let video = services.bili.get_video_view(bvid).await?;
+                    let tracks = resolved_video_tracks(&track, &video)?;
+                    let mut first = tracks[0].clone();
+                    first.id.clone_from(&track.id);
+                    let _ = video_tx.send((video.pages, tracks));
+                    first
+                } else {
+                    drop(video_tx);
+                    track
+                };
                 resolve_audio_source(&services, &track, quality, report_history, cancel).await
             }
         });
@@ -1279,15 +1351,28 @@ impl AppState {
         self.active_resolve_abort = Some(resolve_handle.abort_handle());
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            if let Ok((pages, tracks)) = video_rx.await {
+                let _ = this.update(cx, |state, cx| {
+                    if state.playback_request.id == req_id
+                        && let Some(current) =
+                            state.queue.expand_current_video(&track.id, tracks).cloned()
+                    {
+                        state.current_video_pages = pages;
+                        state.persist_queue();
+                        state.load_lyrics_for_track(&current, req_id, false, cx);
+                        state.notify_ui(cx);
+                    }
+                });
+            }
             let resolve_res = resolve_handle.await;
 
             let _ = this.update(cx, |state, cx| {
-                if state.resolve_request_id != req_id {
+                let Some(autoplay) = state.playback_request.finish(req_id) else {
                     if let Ok(Ok((_, Some(prep), _, _))) = resolve_res {
                         prep.abort();
                     }
                     return;
-                }
+                };
                 state.active_resolve_cancel = None;
                 state.active_resolve_abort = None;
                 match resolve_res {
@@ -1295,10 +1380,15 @@ impl AppState {
                         state.active_prepared = prepared;
                         state.current_track_audio_path = file_path;
                         state.current_audio_badge = audio_badge;
-                        let audio_gen = state.services.audio.play(source, 0.0);
+                        let audio_gen = if autoplay {
+                            state.services.audio.play(source, 0.0)
+                        } else {
+                            state.services.audio.play_paused(source, 0.0)
+                        };
                         state.audio_generation = audio_gen;
-                        state.snapshot = state.services.audio.snapshot();
-                        state.update_os_media_metadata(&track);
+                        if let Some(current) = state.current_track().cloned() {
+                            state.update_os_media_metadata(&current);
+                        }
                     }
                     Ok(Err(err)) => {
                         if !cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -1314,6 +1404,14 @@ impl AppState {
                         state.show_toast(format!("播放任务异常: {err}"), true, cx);
                     }
                 }
+                if needs_video
+                    && state
+                        .current_track()
+                        .is_some_and(|t| matches!(t.source, TrackSource::BiliVideo { cid: 0, .. }))
+                {
+                    state.lyrics_loading = false;
+                }
+                state.refresh_playback_snapshot();
                 state.notify_ui(cx);
             });
         })
@@ -1387,10 +1485,8 @@ impl AppState {
                 .await;
 
             let _ = this.update(cx, |state, cx| {
-                let matches_current = state
-                    .current_track()
-                    .is_some_and(|t| t.id == track_id);
-                if matches_current && state.resolve_request_id == req_id {
+                let matches_current = state.current_track().is_some_and(|t| t.id == track_id);
+                if matches_current && state.playback_request.id == req_id {
                     state.lyrics_loading = false;
                     if let Ok(Ok((data, saved_offset, fresh))) = res {
                         let found = !data.lines.is_empty();
@@ -1420,7 +1516,7 @@ impl AppState {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
-        let req_id = self.resolve_request_id;
+        let req_id = self.playback_request.id;
         self.lyrics_loading = true;
         self.show_toast("正在多源智能匹配歌词…", false, cx);
         self.load_lyrics_for_track(&track, req_id, true, cx);
@@ -1668,6 +1764,20 @@ impl AppState {
         self.last_mc_track_id = Some(track.id.clone());
     }
 
+    fn refresh_playback_snapshot(&mut self) {
+        self.snapshot = self.services.audio.snapshot();
+        if let Some(autoplay) = self.playback_request.autoplay {
+            self.snapshot.state = if autoplay {
+                PlaybackState::Loading
+            } else {
+                PlaybackState::Paused
+            };
+            self.snapshot.position_secs = 0.0;
+            self.snapshot.duration_secs = 0.0;
+            self.snapshot.error = None;
+        }
+    }
+
     fn start_background_loops(&self, cx: &mut Context<Self>) {
         // Adaptive ticker: 100ms while playing or visible; 500ms while paused & hidden in tray.
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -1711,7 +1821,7 @@ impl AppState {
                 let ok = this.update(cx, |state, cx| {
                     let prev_pos = state.snapshot.position_secs;
                     let prev_state = state.snapshot.state;
-                    state.snapshot = state.services.audio.snapshot();
+                    state.refresh_playback_snapshot();
                     let playing = state.snapshot.state == PlaybackState::Playing;
 
                     if state.is_full_screen && playing {
@@ -1727,12 +1837,12 @@ impl AppState {
                     }
                     for action in actions {
                         match action {
-                            MediaControlAction::Play => state.services.audio.resume(),
-                            MediaControlAction::Pause => state.services.audio.pause(),
+                            MediaControlAction::Play => state.set_playing(Some(true), cx),
+                            MediaControlAction::Pause => state.set_playing(Some(false), cx),
                             MediaControlAction::Toggle => state.toggle_play(cx),
                             MediaControlAction::Next => state.next_track(false, cx),
                             MediaControlAction::Previous => state.prev_track(cx),
-                            MediaControlAction::Stop => state.services.audio.stop(),
+                            MediaControlAction::Stop => state.stop_playback(),
                             MediaControlAction::Seek(pos) => state.seek(pos, cx),
                             MediaControlAction::SeekBy(delta) => {
                                 let p = (state.snapshot.position_secs + delta).max(0.0);
@@ -1920,6 +2030,46 @@ fn lyrics_data_to_cached(data: &LyricsData, offset_ms: f64, manual: bool) -> Cac
     }
 }
 
+fn resolved_video_tracks(track: &TrackItem, video: &VideoInfo) -> anyhow::Result<Vec<TrackItem>> {
+    let TrackSource::BiliVideo { bvid, aid, cid, .. } = &video.track.source else {
+        anyhow::bail!("无法解析视频分 P cid");
+    };
+    let make_track = |cid, part_title, duration| TrackItem {
+        id: format!("{bvid}:{cid}"),
+        duration_secs: duration,
+        source: TrackSource::BiliVideo {
+            bvid: bvid.clone(),
+            aid: *aid,
+            cid,
+            part_title,
+        },
+        ..track.clone()
+    };
+    let mut tracks: Vec<_> = video
+        .pages
+        .iter()
+        .filter(|page| page.cid > 0)
+        .map(|page| {
+            make_track(
+                page.cid,
+                (!page.part.is_empty()).then(|| page.part.clone()),
+                if page.duration > 0.0 {
+                    page.duration
+                } else {
+                    track.duration_secs
+                },
+            )
+        })
+        .collect();
+    if tracks.is_empty() {
+        if *cid == 0 {
+            anyhow::bail!("无法解析视频分 P cid");
+        }
+        tracks.push(make_track(*cid, None, video.track.duration_secs));
+    }
+    Ok(tracks)
+}
+
 async fn resolve_audio_source(
     services: &Services,
     track: &TrackItem,
@@ -1966,38 +2116,17 @@ async fn resolve_audio_source(
             Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到音频直链")))
         }
         TrackSource::BiliVideo { bvid, aid, cid, .. } => {
-            let (resolved_aid, resolved_cid) = if *cid > 0 {
-                (*aid, *cid)
-            } else {
-                let view = services.bili.get_video_view(bvid).await?;
-                let first_cid = view
-                    .pages
-                    .first()
-                    .map(|p| p.cid)
-                    .or(match view.track.source {
-                        TrackSource::BiliVideo { cid, .. } => Some(cid),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                let resolved_aid = match view.track.source {
-                    TrackSource::BiliVideo { aid, .. } => aid,
-                    _ => *aid,
-                };
-                (resolved_aid, first_cid)
-            };
-            if is_cancelled() {
-                anyhow::bail!("playback resolve cancelled");
-            }
-            if resolved_cid == 0 {
+            let (aid, cid) = (*aid, *cid);
+            if cid == 0 {
                 anyhow::bail!("无法解析视频分 P cid");
             }
-            if report_history && resolved_aid > 0 {
+            if report_history && aid > 0 {
                 let bili = services.bili.clone();
                 tokio::spawn(async move {
-                    let _ = bili.report_heartbeat(resolved_aid, resolved_cid, 0).await;
+                    let _ = bili.report_heartbeat(aid, cid, 0).await;
                 });
             }
-            let info = services.bili.get_playurl(bvid, resolved_cid, quality).await?;
+            let info = services.bili.get_playurl(bvid, cid, quality).await?;
             let mut last_err = None;
             let mut tried = std::collections::HashSet::new();
             for stream in &info.streams {
@@ -2098,4 +2227,121 @@ fn load_search_history(store: &Store) -> Vec<String> {
         .and_then(|v| v.get("items").cloned())
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MediaPage, PlayQueue, PlaybackRequest, TrackItem, TrackSource, VideoInfo,
+        resolved_video_tracks,
+    };
+
+    fn video(cid: u64) -> TrackItem {
+        TrackItem {
+            id: format!("BV1:{cid}"),
+            title: "Video".into(),
+            artist: "Artist".into(),
+            artist_mid: None,
+            cover: String::new(),
+            duration_secs: 0.0,
+            source: TrackSource::BiliVideo {
+                bvid: "BV1".into(),
+                aid: 2,
+                cid,
+                part_title: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_completion_obeys_request_order_pause_and_clear() {
+        let mut pending = PlaybackRequest::default();
+        let old = pending.begin();
+        let (fail, blocked) = tokio::sync::oneshot::channel();
+        let lookup = tokio::spawn(async move {
+            blocked.await.unwrap();
+            Err::<(), _>("stale lookup failure")
+        });
+        let new = pending.begin();
+        assert!(pending.set_playing(Some(false)));
+        fail.send(()).unwrap();
+        assert_eq!(lookup.await.unwrap(), Err("stale lookup failure"));
+        assert_eq!(pending.finish(old), None);
+        assert_eq!(pending.finish(new), Some(false));
+        assert_eq!(pending.finish(new), None);
+        assert!(!pending.set_playing(Some(false)));
+
+        let cleared = pending.begin();
+        pending.invalidate();
+        assert_eq!(pending.finish(cleared), None);
+        let retry = pending.begin();
+        assert!(pending.set_playing(None));
+        assert!(pending.set_playing(Some(true)));
+        assert_eq!(pending.finish(retry), Some(true));
+    }
+
+    #[test]
+    fn paused_restored_video_resolves_pages_and_retries_stream_with_same_id() {
+        let placeholder = video(0);
+        let mut queue = PlayQueue::with_seed(1);
+        queue.set_queue(vec![placeholder.clone()], 0);
+        let mut pending = PlaybackRequest::default();
+        let first_request = pending.begin();
+        assert!(pending.set_playing(Some(false)));
+        let mut info = VideoInfo {
+            track: video(11),
+            pages: vec![
+                MediaPage {
+                    cid: 0,
+                    ..MediaPage::default()
+                },
+                MediaPage {
+                    cid: 11,
+                    page: 1,
+                    part: "First".into(),
+                    duration: 60.0,
+                    ..MediaPage::default()
+                },
+                MediaPage {
+                    cid: 12,
+                    page: 2,
+                    part: "Second".into(),
+                    duration: 120.0,
+                    ..MediaPage::default()
+                },
+            ],
+            description: String::new(),
+            raw: serde_json::Value::Null,
+        };
+        let pages = resolved_video_tracks(&placeholder, &info).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].duration_secs, 60.0);
+        assert!(matches!(&pages[0].source, TrackSource::BiliVideo {
+            aid: 2, cid: 11, part_title: Some(title), ..
+        } if title == "First"));
+        queue.expand_current_video(&placeholder.id, pages).unwrap();
+        // A stream failure after metadata resolution leaves the resolved queue available to retry.
+        assert_eq!(pending.finish(first_request), Some(false));
+        let retry = pending.begin();
+        assert!(matches!(
+            queue.current().unwrap().source,
+            TrackSource::BiliVideo { cid: 11, .. }
+        ));
+        assert_eq!(queue.current().unwrap().id, placeholder.id);
+        assert_eq!(pending.finish(retry), Some(true));
+        assert_eq!(queue.next_track(false).unwrap().id, "BV1:12");
+
+        info.pages.clear();
+        assert_eq!(
+            resolved_video_tracks(&placeholder, &info).unwrap()[0].id,
+            "BV1:11"
+        );
+        info.track = video(0);
+        assert_eq!(
+            resolved_video_tracks(&placeholder, &info)
+                .unwrap_err()
+                .to_string(),
+            "无法解析视频分 P cid"
+        );
+    }
 }
