@@ -266,10 +266,51 @@ fn quoted(title: &str) -> impl Iterator<Item = (&str, usize, usize)> {
     })
 }
 
+fn is_bili_id_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() == 12
+        && bytes[0..2].eq_ignore_ascii_case(b"bv")
+        && bytes[2] == b'1'
+        && bytes[3..].iter().all(|b| b.is_ascii_alphanumeric())
+    {
+        return true;
+    }
+    bytes.len() >= 4
+        && bytes[0..2].eq_ignore_ascii_case(b"av")
+        && bytes[2..].iter().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn contains_ascii_phrase(haystack: &str, phrase: &str) -> bool {
+    let h_bytes = haystack.as_bytes();
+    let p_len = phrase.len();
+    if p_len == 0 || p_len > h_bytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(phrase) {
+        let idx = start + rel;
+        let end = idx + p_len;
+        let left_ok = idx == 0 || !h_bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 fn is_decoration(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    DECORATION_PATTERN.iter().any(|token| lower.contains(token))
-        || lower
+    let trimmed = lower.trim();
+    DECORATION_PATTERN.iter().any(|token| {
+        if token.is_ascii() {
+            contains_ascii_phrase(&lower, token)
+        } else {
+            lower.contains(token)
+        }
+    }) || is_bili_id_token(trimmed)
+        || trimmed
             .strip_prefix('p')
             .is_some_and(|value| value.trim_start().starts_with(|c: char| c.is_ascii_digit()))
         || lower.contains('第')
@@ -297,10 +338,22 @@ pub fn clean_track_title(title: &str) -> String {
     let mut output = cleaned;
     let mut cleaned = output.to_ascii_lowercase();
     for token in DECORATION_TOKENS {
-        while let Some(index) = cleaned.find(token) {
+        let mut search_from = 0;
+        while let Some(rel) = cleaned[search_from..].find(token) {
+            let index = search_from + rel;
             let end = index + token.len();
+            if token.is_ascii() {
+                let bytes = cleaned.as_bytes();
+                let left_ok = index == 0 || !bytes[index - 1].is_ascii_alphanumeric();
+                let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                if !left_ok || !right_ok {
+                    search_from = index + 1;
+                    continue;
+                }
+            }
             output.replace_range(index..end, &" ".repeat(token.len()));
             cleaned.replace_range(index..end, &" ".repeat(token.len()));
+            search_from = end;
         }
     }
     let mut topic = false;
@@ -319,6 +372,7 @@ pub fn clean_track_title(title: &str) -> String {
     output
         .replace(['_', '|', '｜'], " ")
         .split_whitespace()
+        .filter(|tok| !is_bili_id_token(tok.trim_matches(|c: char| !c.is_ascii_alphanumeric())))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -402,9 +456,23 @@ pub fn build_title_candidates(title: &str) -> Vec<String> {
             }
         }
         if latin.chars().count() >= 2 {
+            let stripped = strip_trailing_feat(&latin);
+            if stripped != latin {
+                push(stripped);
+            }
             push(&latin);
         }
-        cleaned.split(SEPARATORS).for_each(&mut *push);
+        for segment in cleaned.split(SEPARATORS) {
+            let stripped = strip_trailing_feat(segment.trim());
+            if stripped != segment.trim() {
+                push(stripped);
+            }
+            push(segment);
+        }
+        let cleaned_base = strip_trailing_feat(&cleaned);
+        if cleaned_base != cleaned {
+            push(cleaned_base);
+        }
         push(&cleaned);
     }
 
@@ -468,25 +536,39 @@ pub(crate) fn strong_match(title: &str, text: &str) -> bool {
     normalize(text).contains(&key)
 }
 
-pub(crate) fn without_trailing_note(title: &str) -> &str {
+fn strip_trailing_feat(title: &str) -> &str {
     let title = title.trim();
-    if !title.ends_with([')', '）']) {
-        return title;
-    }
-    let mut depth = 0u32;
-    for (index, ch) in title.char_indices().rev() {
-        match ch {
-            ')' | '）' => depth += 1,
-            '(' | '（' => {
-                depth -= 1;
-                if depth == 0 && index != 0 {
-                    return title[..index].trim_end();
-                }
+    let lower = title.to_ascii_lowercase();
+    for marker in [" feat.", " feat ", " ft.", " ft ", " featuring "] {
+        if let Some(idx) = lower.find(marker) {
+            let prefix = title[..idx].trim_end();
+            if !prefix.is_empty() {
+                return prefix;
             }
-            _ => {}
         }
     }
     title
+}
+
+pub(crate) fn without_trailing_note(title: &str) -> &str {
+    let mut title = title.trim();
+    if title.ends_with([')', '）']) {
+        let mut depth = 0u32;
+        for (index, ch) in title.char_indices().rev() {
+            match ch {
+                ')' | '）' => depth += 1,
+                '(' | '（' => {
+                    depth -= 1;
+                    if depth == 0 && index != 0 {
+                        title = title[..index].trim_end();
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    strip_trailing_feat(title)
 }
 
 #[cfg(test)]
@@ -510,6 +592,27 @@ mod tests {
         assert_eq!(
             without_trailing_note("視界の隅 朽ちる音 (新川崎(仮))"),
             "視界の隅 朽ちる音"
+        );
+    }
+
+    #[test]
+    fn preserves_words_with_decoration_substrings_and_strips_bili_ids_and_feat() {
+        assert_eq!(
+            build_search_queries("【Hi-Res无损】《Alive》ClariS")[0],
+            "Alive"
+        );
+        assert_eq!(build_search_queries("【4K】《Discover》")[0], "Discover");
+        assert_eq!(clean_track_title("Django - Adjust"), "Django - Adjust");
+        assert_eq!(
+            build_search_queries("【BV1GJ411x7h7】Never Gonna Give You Up av170001")[0],
+            "Never Gonna Give You Up"
+        );
+        assert_eq!(without_trailing_note("Stay feat. Justin Bieber"), "Stay");
+        assert_eq!(without_trailing_note("怪物 ft. YOASOBI"), "怪物");
+        assert_eq!(without_trailing_note("Feature Film"), "Feature Film");
+        assert_eq!(without_trailing_note("Left Behind"), "Left Behind");
+        assert!(
+            build_search_queries("Stay feat. Justin Bieber").contains(&"Stay".into())
         );
     }
 }

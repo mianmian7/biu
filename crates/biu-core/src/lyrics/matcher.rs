@@ -15,13 +15,17 @@
 
 use super::{LyricsClient, kana_to_romaji};
 use crate::auto_lyrics::titles::{
-    build_search_queries, clean_track_title, has_word, normalize, strong_match,
+    build_search_queries, clean_track_title, contains_ascii_phrase, normalize, strong_match,
     without_trailing_note,
 };
 use crate::bili::BiliClient;
 use crate::{LyricsCandidate, LyricsData, LyricsProvider, TrackItem, TrackSource};
 use futures::{StreamExt, stream};
 use std::collections::HashSet;
+use std::time::Duration;
+
+const PROVIDER_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
+const PROVIDER_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bump this whenever auto-matching heuristics improve significantly so stale
 /// low-quality auto-cached entries upgrade automatically (manual entries are untouched).
@@ -112,9 +116,16 @@ fn strip_leading_track_index(raw: &str) -> String {
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits > 0 && digits <= 3 {
         let after_num = &rest[digits..];
-        let trimmed = after_num.trim_start_matches([' ', '.', '、', '-', '_', '—', ')']);
-        if !trimmed.is_empty() && after_num.len() != trimmed.len() {
-            return trimmed.trim().to_owned();
+        let after_ws = after_num.trim_start_matches(' ');
+        let has_punct_sep = after_ws.starts_with(['.', '、', '-', '_', '—', ')', ':', '：']);
+        let zero_padded_space =
+            rest.starts_with('0') && digits >= 2 && after_num.starts_with(' ');
+        if has_punct_sep || zero_padded_space {
+            let trimmed =
+                after_num.trim_start_matches([' ', '.', '、', '-', '_', '—', ')', ':', '：']);
+            if !trimmed.is_empty() {
+                return trimmed.trim().to_owned();
+            }
         }
     }
     rest.to_owned()
@@ -221,9 +232,10 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
         effective.clone()
     };
     let clean_eff = clean_track_title(&effective);
+    let clean_eff_base = without_trailing_note(&clean_eff);
     let cand_base = without_trailing_note(&candidate.title);
     let cand_norm = normalize(cand_base);
-    let eff_norm = normalize(&clean_eff);
+    let eff_norm = normalize(clean_eff_base);
     let raw_eff_norm = normalize(&effective);
 
     if cand_norm.is_empty() {
@@ -270,6 +282,10 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
     }
 
     // 2. Artist relevance (0..=25)
+    let full_norm = normalize(&full_context);
+    let info_artist_norm = normalize(&info.artist);
+    let full_romaji = kana_to_romaji(&full_context);
+    let info_artist_romaji = kana_to_romaji(&info.artist);
     let artist_match = candidate.artist.split(" / ").any(|singer| {
         let singer = singer.trim();
         let singer_base = without_trailing_note(singer);
@@ -277,13 +293,22 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
             return false;
         }
         let s_norm = normalize(singer_base);
+        let singer_romaji = kana_to_romaji(singer_base);
         strong_match(singer_base, &full_context)
             || strong_match(singer_base, &info.artist)
-            || (!info.artist.is_empty() && normalize(&kana_to_romaji(singer_base)) == normalize(&info.artist))
+            || (singer_romaji != singer_base
+                && (strong_match(&singer_romaji, &full_context)
+                    || strong_match(&singer_romaji, &info.artist)
+                    || (!info_artist_norm.is_empty()
+                        && normalize(&singer_romaji) == info_artist_norm)))
+            || (singer_base.is_ascii()
+                && ((full_romaji != full_context && strong_match(singer_base, &full_romaji))
+                    || (info_artist_romaji != info.artist
+                        && strong_match(singer_base, &info_artist_romaji))))
             || (!s_norm.is_empty()
+                && !s_norm.is_ascii()
                 && s_norm.chars().count() >= 2
-                && (normalize(&full_context).contains(&s_norm)
-                    || normalize(&info.artist).contains(&s_norm)))
+                && (full_norm.contains(&s_norm) || info_artist_norm.contains(&s_norm)))
     });
     let artist_score = if artist_match { 25 } else { 0 };
 
@@ -331,12 +356,12 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
         ("吉他版", 18),
     ] {
         let cand_has = if kw.is_ascii() {
-            has_word(&cand_lower, kw) || cand_lower.contains(kw)
+            contains_ascii_phrase(&cand_lower, kw)
         } else {
             cand_lower.contains(kw)
         };
         let title_has = if kw.is_ascii() {
-            has_word(&title_lower, kw) || title_lower.contains(kw)
+            contains_ascii_phrase(&title_lower, kw)
         } else {
             title_lower.contains(kw)
         };
@@ -351,7 +376,7 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
             .strip_prefix(cand_base)
             .unwrap_or_default(),
     );
-    if !note.is_empty() && !normalize(&full_context).contains(&note) && modifier_penalty == 0 {
+    if !note.is_empty() && !full_norm.contains(&note) && modifier_penalty == 0 {
         modifier_penalty += 6;
     }
 
@@ -393,6 +418,8 @@ pub fn is_meaningful_lyrics(data: &LyricsData) -> bool {
         "纯音乐,请欣赏",
         "此歌曲为没有填词的纯音乐",
         "该歌曲为纯音乐",
+        "暂无歌词",
+        "暂时没有歌词",
         "no lyrics",
         "instrumental",
     ];
@@ -428,6 +455,15 @@ fn is_metadata_line(lower: &str) -> bool {
     false
 }
 
+fn candidate_dedup_key(cand: &LyricsCandidate) -> (LyricsProvider, String) {
+    (
+        cand.provider,
+        cand.provider_key
+            .clone()
+            .unwrap_or_else(|| cand.id.to_string()),
+    )
+}
+
 /// Search across NetEase, QQ Music, and LRCLIB in parallel for a manual user query,
 /// returning deduplicated candidates sorted by relevance.
 pub async fn search_all_providers(
@@ -436,16 +472,24 @@ pub async fn search_all_providers(
     info: Option<&TrackQueryInfo>,
 ) -> (Vec<LyricsCandidate>, Vec<String>) {
     let (netease, qq, lrclib) = tokio::join!(
-        client.search_netease(query, 15),
-        client.search_qq(query, 15),
-        client.search_lrclib(query),
+        tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, client.search_netease(query, 15)),
+        tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, client.search_qq(query, 15)),
+        tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, client.search_lrclib(query)),
     );
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
     let mut errors = Vec::new();
     for (name, res) in [("网易云", netease), ("QQ音乐", qq), ("LRCLIB", lrclib)] {
         match res {
-            Ok(mut list) => items.append(&mut list),
-            Err(err) => errors.push(format!("{name}：{err}")),
+            Ok(Ok(list)) => {
+                for cand in list {
+                    if seen.insert(candidate_dedup_key(&cand)) {
+                        items.push(cand);
+                    }
+                }
+            }
+            Ok(Err(err)) => errors.push(format!("{name}：{err}")),
+            Err(_) => errors.push(format!("{name}：请求超时")),
         }
     }
     if let Some(info) = info {
@@ -468,20 +512,33 @@ pub async fn auto_match_lyrics(
     }
 
     // Parallel fan-out: NetEase & QQ Music for top 3 queries, LRCLIB for top 2 queries.
+    // Each call is bounded by `PROVIDER_SEARCH_TIMEOUT` so one blocked provider never stalls matching.
     let mut futs: Vec<futures::future::BoxFuture<'_, Vec<LyricsCandidate>>> = Vec::new();
     for (idx, q) in queries.iter().take(3).enumerate() {
         let q1 = q.clone();
         futs.push(Box::pin(async move {
-            lyrics.search_netease(&q1, 10).await.unwrap_or_default()
+            tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, lyrics.search_netease(&q1, 10))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
         }));
         let q2 = q.clone();
         futs.push(Box::pin(async move {
-            lyrics.search_qq(&q2, 10).await.unwrap_or_default()
+            tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, lyrics.search_qq(&q2, 10))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
         }));
         if idx < 2 {
             let q3 = q.clone();
             futs.push(Box::pin(async move {
-                lyrics.search_lrclib(&q3).await.unwrap_or_default()
+                tokio::time::timeout(PROVIDER_SEARCH_TIMEOUT, lyrics.search_lrclib(&q3))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
             }));
         }
     }
@@ -492,13 +549,7 @@ pub async fn auto_match_lyrics(
     let mut scored: Vec<(i32, LyricsCandidate)> = Vec::new();
     for batch in batches {
         for cand in batch {
-            let key = (
-                cand.provider,
-                cand.provider_key
-                    .clone()
-                    .unwrap_or_else(|| cand.id.to_string()),
-            );
-            if seen.insert(key) {
+            if seen.insert(candidate_dedup_key(&cand)) {
                 let s = score_candidate(&cand, &info);
                 if s >= 34 {
                     scored.push((s, cand));
@@ -512,7 +563,10 @@ pub async fn auto_match_lyrics(
     let top: Vec<(i32, LyricsCandidate)> = scored.into_iter().take(4).collect();
     let fetched: Vec<(i32, LyricsCandidate, LyricsData)> = stream::iter(top.into_iter().map(
         |(base_score, cand)| async move {
-            let data = lyrics.fetch(&cand).await.ok()?;
+            let data = tokio::time::timeout(PROVIDER_FETCH_TIMEOUT, lyrics.fetch(&cand))
+                .await
+                .ok()?
+                .ok()?;
             if !is_meaningful_lyrics(&data) {
                 return None;
             }
@@ -545,7 +599,9 @@ pub async fn auto_match_lyrics(
         // if not, still use our medium-confidence music lyrics!
         if let (Some(bili), TrackSource::BiliVideo { bvid, cid, .. }) = (bili, &track.source)
             && !bvid.is_empty()
-            && let Ok(Some(cc)) = bili.get_video_subtitles(bvid, *cid).await
+            && let Ok(Ok(Some(cc))) =
+                tokio::time::timeout(PROVIDER_FETCH_TIMEOUT, bili.get_video_subtitles(bvid, *cid))
+                    .await
             && is_meaningful_lyrics(&cc)
         {
             return Some(SmartLyricsMatch {
@@ -564,7 +620,8 @@ pub async fn auto_match_lyrics(
     // No music catalog hit at all -> fallback to Bilibili CC subtitles.
     if let (Some(bili), TrackSource::BiliVideo { bvid, cid, .. }) = (bili, &track.source)
         && !bvid.is_empty()
-        && let Ok(Some(cc)) = bili.get_video_subtitles(bvid, *cid).await
+        && let Ok(Ok(Some(cc))) =
+            tokio::time::timeout(PROVIDER_FETCH_TIMEOUT, bili.get_video_subtitles(bvid, *cid)).await
         && is_meaningful_lyrics(&cc)
     {
         return Some(SmartLyricsMatch {
@@ -672,6 +729,101 @@ mod tests {
             "",
         );
         assert!(is_meaningful_lyrics(&real));
+
+        let placeholder = parse_lyrics("[00:00.00]暂无歌词\n[00:01.00]暂时没有歌词", "", "", "");
+        assert!(!is_meaningful_lyrics(&placeholder));
+    }
+
+    #[test]
+    fn preserves_numeric_song_titles_while_stripping_track_indices() {
+        assert_eq!(effective_search_title("21 Guns", None), "21 Guns");
+        assert_eq!(effective_search_title("7 Years", None), "7 Years");
+        assert_eq!(effective_search_title("365 Days", None), "365 Days");
+        assert_eq!(effective_search_title("合集", Some("05 七里香")), "七里香");
+        assert_eq!(effective_search_title("合集", Some("3 - 晴天")), "晴天");
+        assert_eq!(effective_search_title("合集", Some("1、晴天")), "晴天");
+        assert_eq!(effective_search_title("合集", Some("P03 - 晴天")), "晴天");
+        assert_eq!(effective_search_title("合集", Some("【P2】晴天")), "晴天");
+    }
+
+    #[test]
+    fn avoids_substring_false_positives_and_matches_kana_romaji_symmetrically() {
+        let alive_info = TrackQueryInfo {
+            title: "【Hi-Res】《Alive》ClariS".into(),
+            part_title: None,
+            artist: "音乐搬运".into(),
+            duration_secs: Some(210.0),
+        };
+        let alive_studio = cand(LyricsProvider::NetEase, "Alive", "ClariS", Some(210.0));
+        let alive_live = cand(
+            LyricsProvider::NetEase,
+            "Alive (Live)",
+            "ClariS",
+            Some(210.0),
+        );
+        let alive_off_vocal = cand(
+            LyricsProvider::NetEase,
+            "Alive (Off Vocal)",
+            "ClariS",
+            Some(210.0),
+        );
+        assert!(score_candidate(&alive_studio, &alive_info) >= 100);
+        assert!(score_candidate(&alive_studio, &alive_info) > score_candidate(&alive_live, &alive_info));
+        assert!(
+            score_candidate(&alive_studio, &alive_info)
+                > score_candidate(&alive_off_vocal, &alive_info) + 25
+        );
+
+        // Short ASCII artist "Ai" must not match inside "Rain".
+        let rain_info = TrackQueryInfo {
+            title: "Stay in Rain".into(),
+            part_title: None,
+            artist: "SomeBand".into(),
+            duration_secs: Some(200.0),
+        };
+        let wrong_ai = cand(LyricsProvider::NetEase, "Stay in Rain", "Ai", Some(200.0));
+        let right_band = cand(
+            LyricsProvider::NetEase,
+            "Stay in Rain",
+            "SomeBand",
+            Some(200.0),
+        );
+        assert_eq!(
+            score_candidate(&right_band, &rain_info) - score_candidate(&wrong_ai, &rain_info),
+            25
+        );
+
+        // Symmetric kana <-> romaji artist matching across full_context.
+        let romaji_title = TrackQueryInfo {
+            title: "【Hi-Res】Yorushika - ただ君に晴れ".into(),
+            part_title: None,
+            artist: "音乐搬运小王".into(),
+            duration_secs: Some(198.0),
+        };
+        let kana_artist = cand(LyricsProvider::NetEase, "ただ君に晴れ", "ヨルシカ", Some(198.0));
+        let other_artist = cand(LyricsProvider::NetEase, "ただ君に晴れ", "其他人", Some(198.0));
+        assert_eq!(
+            score_candidate(&kana_artist, &romaji_title) - score_candidate(&other_artist, &romaji_title),
+            25
+        );
+
+        let kana_title = TrackQueryInfo {
+            title: "【中字】ヨルシカ - ただ君に晴れ".into(),
+            part_title: None,
+            artist: "音乐搬运小王".into(),
+            duration_secs: Some(198.0),
+        };
+        let romaji_artist = cand(
+            LyricsProvider::Lrclib,
+            "ただ君に晴れ",
+            "Yorushika",
+            Some(198.0),
+        );
+        let other_lrclib = cand(LyricsProvider::Lrclib, "ただ君に晴れ", "Someone", Some(198.0));
+        assert_eq!(
+            score_candidate(&romaji_artist, &kana_title) - score_candidate(&other_lrclib, &kana_title),
+            25
+        );
     }
 
     #[tokio::test]

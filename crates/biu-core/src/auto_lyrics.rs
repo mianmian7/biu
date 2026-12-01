@@ -603,9 +603,24 @@ pub fn format_lrc(lines: &[LyricLine], text: impl Fn(&LyricLine) -> Option<&str>
     use std::fmt::Write;
     let mut output = String::new();
     for line in lines {
-        if let Some(text) = text(line).map(str::trim).filter(|text| !text.is_empty())
+        if let Some(raw) = text(line).map(str::trim).filter(|text| !text.is_empty())
             && line.start_secs.is_finite()
         {
+            let sanitized;
+            let text = if raw.contains(['\n', '\r']) {
+                sanitized = raw
+                    .lines()
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                sanitized.as_str()
+            } else {
+                raw
+            };
+            if text.is_empty() {
+                continue;
+            }
             let time = (line.start_secs.max(0.0) * 100.0).round() as u64;
             if !output.is_empty() {
                 output.push('\n');
@@ -759,6 +774,15 @@ mod tests {
             format_lrc(&lyrics.lines, |line| line.translation.as_deref()),
             "[00:03.50]def"
         );
+        let bilingual = vec![LyricLine {
+            start_secs: 12.34,
+            text: "昨日までの自分\n截至昨日的自己".into(),
+            ..LyricLine::default()
+        }];
+        let serialized = format_lrc(&bilingual, |line| Some(line.text.as_str()));
+        let round_trip = crate::lyrics::parse_lrc(&serialized);
+        assert_eq!(round_trip.len(), 1);
+        assert_eq!(round_trip[0].text, "昨日までの自分 截至昨日的自己");
     }
 
     #[tokio::test]

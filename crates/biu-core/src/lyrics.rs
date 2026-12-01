@@ -284,17 +284,7 @@ impl LyricsClient {
         );
         let raw_lrc = unescape_html(data["lyric"].as_str().unwrap_or_default());
         let raw_trans = unescape_html(data["trans"].as_str().unwrap_or_default());
-        let cleaned_trans = raw_trans
-            .lines()
-            .filter(|line| {
-                let text = line
-                    .rsplit_once(']')
-                    .map(|(_, rest)| rest.trim())
-                    .unwrap_or("");
-                !text.is_empty() && text != "//"
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let cleaned_trans = clean_qq_translation(&raw_trans);
         let mut lyrics = parse_lyrics(&raw_lrc, "", &cleaned_trans, "");
         lyrics.source = Some("qqmusic".into());
         Ok(lyrics)
@@ -320,15 +310,77 @@ pub(crate) fn unescape_html(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
     }
-    input
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#039;", "'")
-        .replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';')
+            && semi <= 12
+            && let Some(decoded) = decode_html_entity(&after_amp[..semi])
+        {
+            out.push(decoded);
+            rest = &after_amp[semi + 1..];
+            continue;
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_html_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        _ => {
+            let num = entity.strip_prefix('#')?;
+            let code = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+                if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                num.parse::<u32>().ok()?
+            };
+            (code != 0).then(|| char::from_u32(code)).flatten()
+        }
+    }
+}
+
+pub(crate) fn clean_qq_translation(raw_trans: &str) -> String {
+    raw_trans
+        .lines()
+        .filter(|line| {
+            let mut rest = line.trim().trim_start_matches('\u{feff}');
+            if rest.starts_with("[offset:") || rest.starts_with("[OFFSET:") {
+                return true;
+            }
+            let mut saw_time = false;
+            while let Some(tag) = rest
+                .trim_start()
+                .strip_prefix('[')
+                .and_then(|s| s.split_once(']'))
+            {
+                if lrc_time(tag.0).is_none() {
+                    break;
+                }
+                saw_time = true;
+                rest = tag.1;
+            }
+            let text = rest.trim();
+            saw_time && !text.is_empty() && text != "//"
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Lines and word starts are in seconds from the start of the audio.
@@ -351,7 +403,11 @@ pub fn parse_lrc(source: &str) -> Vec<LyricLine> {
     for row in source.lines() {
         let mut rest = row.trim().trim_start_matches('\u{feff}');
         let mut times = Vec::new();
-        while let Some(tag) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        while let Some(tag) = rest
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+        {
             let Some(time) = lrc_time(tag.0) else { break };
             times.push(time);
             rest = tag.1;
@@ -372,14 +428,23 @@ pub fn parse_lrc(source: &str) -> Vec<LyricLine> {
 fn lrc_time(tag: &str) -> Option<f64> {
     let (minutes, rest) = tag.split_once(':')?;
     let (seconds, fraction) = rest.split_once(['.', ':']).unwrap_or((rest, ""));
+    if minutes.is_empty()
+        || seconds.is_empty()
+        || !minutes.bytes().all(|b| b.is_ascii_digit())
+        || !seconds.bytes().all(|b| b.is_ascii_digit())
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let seconds = seconds.parse::<u32>().ok()?;
-    if seconds >= 60 || fraction.len() > 3 {
+    if seconds >= 60 {
         return None;
     }
     let fraction_value = if fraction.is_empty() {
         0.0
     } else {
-        f64::from(fraction.parse::<u32>().ok()?) / 10_f64.powi(fraction.len() as i32)
+        let capped = &fraction[..fraction.len().min(6)];
+        f64::from(capped.parse::<u32>().ok()?) / 10_f64.powi(capped.len() as i32)
     };
     Some(minutes.parse::<u64>().ok()? as f64 * 60.0 + f64::from(seconds) + fraction_value)
 }
@@ -637,5 +702,38 @@ mod tests {
         assert_eq!(cached.data().lines[0].start_secs, 1.5);
         assert_eq!(cached.data().lines[0].translation.as_deref(), Some("y"));
         Ok(())
+    }
+
+    #[test]
+    fn parses_spaced_multi_timestamps_high_precision_fractions_and_rejects_signs() {
+        let lrc = "\
+[00:01.00] [00:10.00] Chorus
+[00:02.00] [Verse] Hello
+[00:03.2345] Sub-ms line
+[+00:04.00] Bad plus minute
+[00:05.+5] Bad plus fraction";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].text, "Chorus");
+        assert!((lines[0].start_secs - 1.0).abs() < 1e-9);
+        assert_eq!(lines[1].text, "[Verse] Hello");
+        assert!((lines[2].start_secs - 3.2345).abs() < 1e-9);
+        assert_eq!(lines[2].text, "Sub-ms line");
+        assert_eq!(lines[3].text, "Chorus");
+        assert!((lines[3].start_secs - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unescapes_qq_numeric_entities_and_preserves_brackets_in_translations() {
+        assert_eq!(
+            unescape_html("A&#40;Live&#41;&#10;B&#x27;s &amp;lt;C&gt;&#0;"),
+            "A(Live)\nB's &lt;C>&#0;"
+        );
+        let raw_trans = "[offset:+100]\n[00:01.00] //\n[00:02.00] 你好 [合]\n[00:03.00]   ";
+        let cleaned = clean_qq_translation(raw_trans);
+        let parsed = parse_lrc(&cleaned);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text, "你好 [合]");
+        assert!((parsed[0].start_secs - 2.1).abs() < 1e-9);
     }
 }
