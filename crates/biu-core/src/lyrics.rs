@@ -315,8 +315,19 @@ pub(crate) fn unescape_html(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';')
-            && semi <= 12
+        let bytes = after_amp.as_bytes();
+        let scan_len = bytes.len().min(13);
+        let mut semi = None;
+        for (i, &b) in bytes[..scan_len].iter().enumerate() {
+            if b == b';' {
+                semi = Some(i);
+                break;
+            }
+            if b == b'&' {
+                break;
+            }
+        }
+        if let Some(semi) = semi
             && let Some(decoded) = decode_html_entity(&after_amp[..semi])
         {
             out.push(decoded);
@@ -735,5 +746,26 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].text, "你好 [合]");
         assert!((parsed[0].start_secs - 2.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unescape_html_is_linear_on_adversarial_ampersands() {
+        let amps = "&".repeat(100_000);
+        let started = std::time::Instant::now();
+        let out = unescape_html(&amps);
+        assert_eq!(out.len(), 100_000);
+        assert_eq!(out, amps);
+
+        let mixed = format!("{amps}&amp;&lt;&#x27;&notanentity;&#1234567890123;");
+        let mixed_out = unescape_html(&mixed);
+        assert_eq!(
+            mixed_out,
+            format!("{amps}&<'&notanentity;&#1234567890123;")
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "unescape_html took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

@@ -128,23 +128,40 @@ impl PlaybackRequest {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LyricsRequestToken {
+    playback_id: u64,
+    lyrics_id: u64,
+}
+
 #[derive(Default)]
 struct LyricsRequest {
     id: u64,
     abort: Option<tokio::task::AbortHandle>,
+    active_auto_align: Option<u64>,
 }
 
 impl LyricsRequest {
-    fn begin(&mut self) -> u64 {
+    fn begin(&mut self, playback_id: u64) -> LyricsRequestToken {
         if let Some(handle) = self.abort.take() {
             handle.abort();
         }
+        self.active_auto_align = None;
         self.id = self.id.wrapping_add(1);
-        self.id
+        LyricsRequestToken {
+            playback_id,
+            lyrics_id: self.id,
+        }
     }
 
-    fn set_abort(&mut self, id: u64, handle: tokio::task::AbortHandle) {
-        if self.id == id {
+    fn begin_auto_align(&mut self, playback_id: u64) -> LyricsRequestToken {
+        let token = self.begin(playback_id);
+        self.active_auto_align = Some(token.lyrics_id);
+        token
+    }
+
+    fn set_abort(&mut self, token: LyricsRequestToken, handle: tokio::task::AbortHandle) {
+        if self.id == token.lyrics_id {
             self.abort = Some(handle);
         } else {
             handle.abort();
@@ -155,17 +172,34 @@ impl LyricsRequest {
         if let Some(handle) = self.abort.take() {
             handle.abort();
         }
+        self.active_auto_align = None;
         self.id = self.id.wrapping_add(1);
     }
 
-    fn finish(&mut self, id: u64) -> bool {
-        if self.id == id {
+    fn finish(&mut self, token: LyricsRequestToken, current_playback_id: u64) -> bool {
+        if current_playback_id == token.playback_id && self.id == token.lyrics_id {
             self.abort = None;
+            if self.active_auto_align == Some(token.lyrics_id) {
+                self.active_auto_align = None;
+            }
             true
         } else {
             false
         }
     }
+
+    fn is_auto_align_running(&self) -> bool {
+        self.active_auto_align.is_some()
+    }
+}
+
+fn commit_lyrics_if_active(
+    lyrics_request: &mut LyricsRequest,
+    token: LyricsRequestToken,
+    current_playback_id: u64,
+    matches_current_track: bool,
+) -> bool {
+    lyrics_request.finish(token, current_playback_id) && matches_current_track
 }
 
 /// Shared background services (pure Rust, zero UI coupling).
@@ -804,6 +838,7 @@ impl AppState {
     fn stop_playback(&mut self) {
         self.playback_request.invalidate();
         self.lyrics_request.cancel();
+        self.auto_lyrics_running = false;
         self.stop_audio();
         self.refresh_playback_snapshot();
         self.lyrics_loading = false;
@@ -1064,6 +1099,11 @@ impl AppState {
             ((self.lyrics_offset_secs + delta) * 10.0).round() / 10.0
         };
         self.lyrics_offset_secs = next.clamp(-30.0, 30.0);
+        // Cancel any in-flight lyrics/alignment task so it cannot overwrite the manual offset
+        // in UI state or on disk.
+        self.lyrics_request.cancel();
+        self.lyrics_loading = false;
+        self.auto_lyrics_running = false;
         if let Some(track) = self.current_track()
             && !self.lyrics.lines.is_empty()
         {
@@ -1295,6 +1335,7 @@ impl AppState {
     pub fn start_playback_for_track(&mut self, track: TrackItem, cx: &mut Context<Self>) {
         self.stop_audio();
         self.lyrics_request.cancel();
+        self.auto_lyrics_running = false;
         let req_id = self.playback_request.begin();
         self.refresh_playback_snapshot();
         self.last_reported_heartbeat_track = None;
@@ -1477,9 +1518,11 @@ impl AppState {
         let duration_hint = (self.snapshot.duration_secs > 0.0)
             .then_some(self.snapshot.duration_secs)
             .or_else(|| (track.duration_secs > 0.0).then_some(track.duration_secs));
-        let lyrics_req_id = self.lyrics_request.begin();
+        let token = self.lyrics_request.begin(req_id);
+        self.auto_lyrics_running = false;
         let handle = services.rt.spawn({
             let services = services.clone();
+            let primary_key = primary_key.clone();
             async move {
                 if !force_rematch {
                     for key in std::iter::once(primary_key.as_str()).chain(legacy_key.as_deref()) {
@@ -1509,33 +1552,36 @@ impl AppState {
                 )
                 .await
                 {
-                    let cached = lyrics_data_to_cached(&matched.lyrics, 0.0, false);
-                    let _ = save_cached_lyrics(
-                        &services.store,
-                        &primary_key,
-                        &cached,
-                        force_rematch,
-                    );
                     return Ok((matched.lyrics, 0.0, true));
                 }
                 Ok((LyricsData::default(), 0.0, true))
             }
         });
-        self.lyrics_request
-            .set_abort(lyrics_req_id, handle.abort_handle());
+        self.lyrics_request.set_abort(token, handle.abort_handle());
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = handle.await;
 
             let _ = this.update(cx, |state, cx| {
                 let matches_current = state.current_track().is_some_and(|t| t.id == track_id);
-                if matches_current
-                    && state.playback_request.id == req_id
-                    && state.lyrics_request.finish(lyrics_req_id)
-                {
+                if commit_lyrics_if_active(
+                    &mut state.lyrics_request,
+                    token,
+                    state.playback_request.id,
+                    matches_current,
+                ) {
                     state.lyrics_loading = false;
                     if let Ok(Ok((data, saved_offset, fresh))) = res {
                         let found = !data.lines.is_empty();
+                        if fresh && found {
+                            let cached = lyrics_data_to_cached(&data, 0.0, false);
+                            let _ = save_cached_lyrics(
+                                &state.services.store,
+                                &primary_key,
+                                &cached,
+                                force_rematch,
+                            );
+                        }
                         let source_label = lyrics_source_display(data.source.as_deref());
                         state.lyrics = data;
                         state.lyrics_offset_secs = saved_offset;
@@ -1583,7 +1629,8 @@ impl AppState {
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
-        let lyrics_req_id = self.lyrics_request.begin();
+        let token = self.lyrics_request.begin(self.playback_request.id);
+        self.auto_lyrics_running = false;
         self.lyrics_loading = true;
         self.show_toast("正在获取 B 站 CC 字幕…", false, cx);
         cx.notify();
@@ -1595,27 +1642,33 @@ impl AppState {
                 if let Some(data) = cc
                     && !data.lines.is_empty()
                 {
-                    let cached = lyrics_data_to_cached(&data, 0.0, true);
-                    let _ = save_cached_lyrics(&services.store, &primary_key, &cached, true);
                     return Ok::<Option<LyricsData>, anyhow::Error>(Some(data));
                 }
                 Ok(None)
             }
         });
-        self.lyrics_request
-            .set_abort(lyrics_req_id, handle.abort_handle());
+        self.lyrics_request.set_abort(token, handle.abort_handle());
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = handle.await;
             let _ = this.update(cx, |state, cx| {
-                if !state.current_track().is_some_and(|t| t.id == expected_track_id)
-                    || !state.lyrics_request.finish(lyrics_req_id)
-                {
+                let still_current = state
+                    .current_track()
+                    .is_some_and(|t| t.id == expected_track_id);
+                if !commit_lyrics_if_active(
+                    &mut state.lyrics_request,
+                    token,
+                    state.playback_request.id,
+                    still_current,
+                ) {
                     return;
                 }
                 state.lyrics_loading = false;
                 match res {
                     Ok(Ok(Some(data))) => {
+                        let cached = lyrics_data_to_cached(&data, 0.0, true);
+                        let _ =
+                            save_cached_lyrics(&state.services.store, &primary_key, &cached, true);
                         state.lyrics = data;
                         state.lyrics_offset_secs = 0.0;
                         if matches!(state.modal, ActiveModal::LyricsSearch) {
@@ -1641,7 +1694,8 @@ impl AppState {
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
-        let lyrics_req_id = self.lyrics_request.begin();
+        let token = self.lyrics_request.begin(self.playback_request.id);
+        self.auto_lyrics_running = false;
         self.lyrics_loading = true;
         cx.notify();
 
@@ -1649,13 +1703,10 @@ impl AppState {
             let services = services.clone();
             async move {
                 let data = services.lyrics.fetch(&candidate).await?;
-                let cached = lyrics_data_to_cached(&data, 0.0, true);
-                let _ = save_cached_lyrics(&services.store, &primary_key, &cached, true);
                 Ok::<LyricsData, anyhow::Error>(data)
             }
         });
-        self.lyrics_request
-            .set_abort(lyrics_req_id, handle.abort_handle());
+        self.lyrics_request.set_abort(token, handle.abort_handle());
 
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = handle.await;
@@ -1663,12 +1714,20 @@ impl AppState {
                 let still_current = state
                     .current_track()
                     .is_some_and(|t| t.id == expected_track_id);
-                if !still_current || !state.lyrics_request.finish(lyrics_req_id) {
+                if !commit_lyrics_if_active(
+                    &mut state.lyrics_request,
+                    token,
+                    state.playback_request.id,
+                    still_current,
+                ) {
                     return;
                 }
                 state.lyrics_loading = false;
                 match res {
                     Ok(Ok(data)) => {
+                        let cached = lyrics_data_to_cached(&data, 0.0, true);
+                        let _ =
+                            save_cached_lyrics(&state.services.store, &primary_key, &cached, true);
                         state.lyrics = data;
                         state.lyrics_offset_secs = 0.0;
                         if matches!(state.modal, ActiveModal::LyricsSearch) {
@@ -1700,7 +1759,9 @@ impl AppState {
                 return;
             }
         };
+        let token = self.lyrics_request.begin_auto_align(self.playback_request.id);
         self.auto_lyrics_running = true;
+        self.lyrics_loading = false;
         self.show_toast("正在执行声纹自动对齐歌词…", false, cx);
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
@@ -1713,36 +1774,47 @@ impl AppState {
         let ffmpeg_path = (!self.settings.ffmpeg_path.trim().is_empty())
             .then(|| PathBuf::from(self.settings.ffmpeg_path.trim()));
 
+        let svc = services.clone();
+        let handle = services.rt.spawn(async move {
+            let audio_path = wait_for_audio_target(wait_target).await?;
+            run_auto_lyrics_task(
+                svc,
+                audio_path,
+                effective_title,
+                track.artist.clone(),
+                ffmpeg_path,
+            )
+            .await
+        });
+        self.lyrics_request.set_abort(token, handle.abort_handle());
+
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let svc = services.clone();
-            let res = services
-                .rt
-                .spawn(async move {
-                    let audio_path = wait_for_audio_target(wait_target).await?;
-                    run_auto_lyrics_task(
-                        svc,
-                        primary_key,
-                        audio_path,
-                        effective_title,
-                        track.artist.clone(),
-                        ffmpeg_path,
-                    )
-                    .await
-                })
-                .await;
+            let res = handle.await;
 
             let _ = this.update(cx, |state, cx| {
-                state.auto_lyrics_running = false;
                 let still_current = state
                     .current_track()
                     .is_some_and(|t| t.id == expected_track_id);
-                if !still_current {
+                if !commit_lyrics_if_active(
+                    &mut state.lyrics_request,
+                    token,
+                    state.playback_request.id,
+                    still_current,
+                ) {
+                    state.auto_lyrics_running = state.lyrics_request.is_auto_align_running();
                     cx.notify();
                     return;
                 }
+                state.auto_lyrics_running = false;
                 match res {
                     Ok(Ok(aligned)) => {
-                        state.lyrics_request.cancel();
+                        let cached = lyrics_data_to_cached(&aligned.lyrics, 0.0, false);
+                        let _ = save_cached_lyrics(
+                            &state.services.store,
+                            &primary_key,
+                            &cached,
+                            false,
+                        );
                         state.lyrics_loading = false;
                         state.lyrics = aligned.lyrics;
                         state.lyrics_offset_secs = 0.0;
@@ -1757,6 +1829,7 @@ impl AppState {
                         );
                     }
                     Ok(Err(e)) => state.show_toast(format!("自动对齐失败: {e}"), true, cx),
+                    Err(e) if e.is_cancelled() => {}
                     Err(e) => state.show_toast(format!("自动对齐任务异常: {e}"), true, cx),
                 }
                 state.notify_playback(cx);
@@ -2052,7 +2125,6 @@ fn is_usable_cached_lyrics(cached: &CachedLyrics) -> bool {
 
 async fn run_auto_lyrics_task(
     services: Arc<Services>,
-    track_key: String,
     audio_path: PathBuf,
     title: String,
     artist: String,
@@ -2064,10 +2136,7 @@ async fn run_auto_lyrics_task(
         media_cache: &services.media_cache,
         ffmpeg: ffmpeg_path.as_deref(),
     };
-    let aligned = run_auto_lyrics(&auto_client, &audio_path, &title, &artist).await?;
-    let cached = lyrics_data_to_cached(&aligned.lyrics, 0.0, false);
-    let _ = save_cached_lyrics(&services.store, &track_key, &cached, false);
-    Ok(aligned)
+    run_auto_lyrics(&auto_client, &audio_path, &title, &artist).await
 }
 
 fn lyrics_data_to_cached(data: &LyricsData, offset_ms: f64, manual: bool) -> CachedLyrics {
@@ -2295,9 +2364,38 @@ fn load_search_history(store: &Store) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedLyrics, LyricsRequest, MediaPage, PlayQueue, PlaybackRequest, TrackItem,
-        TrackSource, VideoInfo, is_usable_cached_lyrics, resolved_video_tracks,
+        CachedLyrics, LyricsData, LyricsRequest, MediaPage, PlayQueue, PlaybackRequest,
+        SMART_MATCHER_VERSION, Store, TrackItem, TrackSource, VideoInfo, commit_lyrics_if_active,
+        is_usable_cached_lyrics, load_cached_lyrics, lyrics_data_to_cached, resolved_video_tracks,
+        save_cached_lyrics,
     };
+    use biu_core::LyricLine;
+
+    struct TempStoreDir(std::path::PathBuf);
+
+    impl TempStoreDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "biu-gpui-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempStoreDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn video(cid: u64) -> TrackItem {
         TrackItem {
@@ -2411,37 +2509,164 @@ mod tests {
     #[tokio::test]
     async fn lyrics_request_aborts_previous_task_and_rejects_stale_completion() {
         let mut req = LyricsRequest::default();
-        let first = req.begin();
+        let first = req.begin(1);
         let task1 = tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         });
         req.set_abort(first, task1.abort_handle());
 
         // Starting a second request (e.g. manual override or track switch) aborts task1.
-        let second = req.begin();
+        let second = req.begin(1);
         assert!(task1.await.unwrap_err().is_cancelled());
-        assert!(!req.finish(first));
-        assert!(req.finish(second));
+        assert!(!req.finish(first, 1));
+        assert!(req.finish(second, 1));
 
         // Cancelling invalidates an in-flight request.
-        let third = req.begin();
+        let third = req.begin(1);
         let task3 = tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         });
         req.set_abort(third, task3.abort_handle());
         req.cancel();
         assert!(task3.await.unwrap_err().is_cancelled());
-        assert!(!req.finish(third));
+        assert!(!req.finish(third, 1));
+    }
+
+    #[tokio::test]
+    async fn stale_rematch_cannot_overwrite_manual_offset_in_state_or_cache() {
+        let dir = TempStoreDir::new("rematch-offset");
+        let store = Store::new(dir.path());
+        let key = "BV1-11";
+        let mut req = LyricsRequest::default();
+        let playback_id = 7;
+
+        let rematch_token = req.begin(playback_id);
+        let rematch_task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        req.set_abort(rematch_token, rematch_task.abort_handle());
+
+        // User adjusts manual offset (+1.5s): cancels in-flight rematch and saves manual offset.
+        req.cancel();
+        assert!(rematch_task.await.unwrap_err().is_cancelled());
+        let manual_data = LyricsData {
+            lines: vec![LyricLine {
+                start_secs: 1.0,
+                text: "manual line".into(),
+                ..LyricLine::default()
+            }],
+            source: Some("netease".into()),
+        };
+        let manual_cached = lyrics_data_to_cached(&manual_data, 1500.0, true);
+        save_cached_lyrics(&store, key, &manual_cached, true).unwrap();
+
+        // Late rematch result tries to commit behind the gate: must be rejected before disk write.
+        let stale_rematch = LyricsData {
+            lines: vec![LyricLine {
+                start_secs: 1.0,
+                text: "stale rematch".into(),
+                ..LyricLine::default()
+            }],
+            source: Some("qqmusic".into()),
+        };
+        if commit_lyrics_if_active(&mut req, rematch_token, playback_id, true) {
+            let cached = lyrics_data_to_cached(&stale_rematch, 0.0, false);
+            save_cached_lyrics(&store, key, &cached, true).unwrap();
+        }
+
+        let stored = load_cached_lyrics(&store, key).unwrap().unwrap();
+        assert_eq!(stored.offset, 1500.0);
+        assert_eq!(stored.source.as_deref(), Some("manual"));
+        assert!(stored.lyrics.as_deref().unwrap().contains("manual line"));
+    }
+
+    #[tokio::test]
+    async fn stale_auto_align_cannot_overwrite_manual_lyrics_or_new_playback() {
+        let dir = TempStoreDir::new("auto-align");
+        let store = Store::new(dir.path());
+        let key = "BV1-22";
+        let mut req = LyricsRequest::default();
+
+        // Start auto-alignment on playback generation 1.
+        let align_token = req.begin_auto_align(1);
+        assert!(req.is_auto_align_running());
+        let align_task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        req.set_abort(align_token, align_task.abort_handle());
+
+        // User manually picks lyrics before alignment finishes.
+        let manual_token = req.begin(1);
+        assert!(!req.is_auto_align_running());
+        assert!(align_task.await.unwrap_err().is_cancelled());
+
+        let manual_data = LyricsData {
+            lines: vec![LyricLine {
+                start_secs: 2.0,
+                text: "chosen manually".into(),
+                ..LyricLine::default()
+            }],
+            source: Some("netease".into()),
+        };
+        assert!(commit_lyrics_if_active(&mut req, manual_token, 1, true));
+        let manual_cached = lyrics_data_to_cached(&manual_data, 0.0, true);
+        save_cached_lyrics(&store, key, &manual_cached, true).unwrap();
+
+        // Stale alignment completion must be rejected and must NOT overwrite cache.
+        assert!(!commit_lyrics_if_active(&mut req, align_token, 1, true));
+        let stored = load_cached_lyrics(&store, key).unwrap().unwrap();
+        assert!(stored.lyrics.as_deref().unwrap().contains("chosen manually"));
+
+        // Playback generation mismatch alone also rejects auto-alignment even for the same track.
+        let align_gen1 = req.begin_auto_align(1);
+        assert!(req.is_auto_align_running());
+        assert!(!commit_lyrics_if_active(&mut req, align_gen1, 2, true));
+        // Cancelling on track switch clears auto-align running state cleanly.
+        req.cancel();
+        assert!(!req.is_auto_align_running());
     }
 
     #[test]
     fn usable_cached_lyrics_preserves_legacy_manual_entries() {
+        assert_eq!(SMART_MATCHER_VERSION, 3);
+
         let legacy_manual = CachedLyrics {
             lyrics: Some("[00:01.00]hello".into()),
             source: Some("manual".into()),
             ..CachedLyrics::default()
         };
         assert!(is_usable_cached_lyrics(&legacy_manual));
+
+        let mut v2_manual_extra = serde_json::Map::new();
+        v2_manual_extra.insert("matcherVersion".into(), serde_json::Value::from(2));
+        v2_manual_extra.insert("manual".into(), serde_json::Value::Bool(true));
+        let v2_manual = CachedLyrics {
+            lyrics: Some("[00:01.00]manual".into()),
+            source: Some("netease".into()),
+            extra: v2_manual_extra,
+            ..CachedLyrics::default()
+        };
+        assert!(is_usable_cached_lyrics(&v2_manual));
+
+        let mut v2_auto_extra = serde_json::Map::new();
+        v2_auto_extra.insert("matcherVersion".into(), serde_json::Value::from(2));
+        let v2_auto = CachedLyrics {
+            lyrics: Some("[00:01.00]old-v2".into()),
+            source: Some("netease".into()),
+            extra: v2_auto_extra,
+            ..CachedLyrics::default()
+        };
+        assert!(!is_usable_cached_lyrics(&v2_auto));
+
+        let mut v3_auto_extra = serde_json::Map::new();
+        v3_auto_extra.insert("matcherVersion".into(), serde_json::Value::from(3));
+        let v3_auto = CachedLyrics {
+            lyrics: Some("[00:01.00]fresh-v3".into()),
+            source: Some("netease".into()),
+            extra: v3_auto_extra,
+            ..CachedLyrics::default()
+        };
+        assert!(is_usable_cached_lyrics(&v3_auto));
 
         let stale_auto = CachedLyrics {
             lyrics: Some("[00:01.00]old".into()),

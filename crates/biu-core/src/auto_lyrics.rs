@@ -609,7 +609,7 @@ pub fn format_lrc(lines: &[LyricLine], text: impl Fn(&LyricLine) -> Option<&str>
             let sanitized;
             let text = if raw.contains(['\n', '\r']) {
                 sanitized = raw
-                    .lines()
+                    .split(['\r', '\n'])
                     .map(str::trim)
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
@@ -783,6 +783,34 @@ mod tests {
         let round_trip = crate::lyrics::parse_lrc(&serialized);
         assert_eq!(round_trip.len(), 1);
         assert_eq!(round_trip[0].text, "昨日までの自分 截至昨日的自己");
+    }
+
+    #[test]
+    fn format_lrc_strips_bare_cr_and_round_trips() {
+        let lines = vec![
+            LyricLine {
+                start_secs: 1.0,
+                text: "A\rB".into(),
+                ..LyricLine::default()
+            },
+            LyricLine {
+                start_secs: 2.0,
+                text: "C\r\nD".into(),
+                ..LyricLine::default()
+            },
+            LyricLine {
+                start_secs: 3.0,
+                text: "\r\r".into(),
+                ..LyricLine::default()
+            },
+        ];
+        let serialized = format_lrc(&lines, |line| Some(line.text.as_str()));
+        assert!(!serialized.contains('\r'), "bare CR leaked: {serialized:?}");
+        assert_eq!(serialized, "[00:01.00]A B\n[00:02.00]C D");
+        let parsed = crate::lyrics::parse_lrc(&serialized);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "A B");
+        assert_eq!(parsed[1].text, "C D");
     }
 
     #[tokio::test]

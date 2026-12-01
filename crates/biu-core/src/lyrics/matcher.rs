@@ -29,7 +29,7 @@ const PROVIDER_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bump this whenever auto-matching heuristics improve significantly so stale
 /// low-quality auto-cached entries upgrade automatically (manual entries are untouched).
-pub const SMART_MATCHER_VERSION: u32 = 2;
+pub const SMART_MATCHER_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct TrackQueryInfo {
@@ -117,7 +117,11 @@ fn strip_leading_track_index(raw: &str) -> String {
     if digits > 0 && digits <= 3 {
         let after_num = &rest[digits..];
         let after_ws = after_num.trim_start_matches(' ');
-        let has_punct_sep = after_ws.starts_with(['.', '、', '-', '_', '—', ')', ':', '：']);
+        let is_time_colon = after_ws
+            .strip_prefix([':', '：'])
+            .is_some_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit));
+        let has_punct_sep = !is_time_colon
+            && after_ws.starts_with(['.', '、', '-', '_', '—', ')', ':', '：']);
         let zero_padded_space =
             rest.starts_with('0') && digits >= 2 && after_num.starts_with(' ');
         if has_punct_sep || zero_padded_space {
@@ -282,10 +286,14 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
     }
 
     // 2. Artist relevance (0..=25)
+    let strip_apostrophes = |s: &str| s.replace(['\'', '’'], "");
     let full_norm = normalize(&full_context);
     let info_artist_norm = normalize(&info.artist);
     let full_romaji = kana_to_romaji(&full_context);
+    let full_romaji_plain = strip_apostrophes(&full_romaji);
     let info_artist_romaji = kana_to_romaji(&info.artist);
+    let info_artist_romaji_plain = strip_apostrophes(&info_artist_romaji);
+    let info_artist_romaji_norm = normalize(&info_artist_romaji);
     let artist_match = candidate.artist.split(" / ").any(|singer| {
         let singer = singer.trim();
         let singer_base = without_trailing_note(singer);
@@ -294,17 +302,29 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
         }
         let s_norm = normalize(singer_base);
         let singer_romaji = kana_to_romaji(singer_base);
+        let singer_romaji_plain = strip_apostrophes(&singer_romaji);
+        let singer_romaji_norm = normalize(&singer_romaji);
+        let full_artist_eq = !s_norm.is_empty()
+            && ((!info_artist_norm.is_empty()
+                && (s_norm == info_artist_norm || singer_romaji_norm == info_artist_norm))
+                || (!info_artist_romaji_norm.is_empty()
+                    && (s_norm == info_artist_romaji_norm
+                        || singer_romaji_norm == info_artist_romaji_norm)));
         strong_match(singer_base, &full_context)
             || strong_match(singer_base, &info.artist)
+            || full_artist_eq
             || (singer_romaji != singer_base
                 && (strong_match(&singer_romaji, &full_context)
+                    || strong_match(&singer_romaji_plain, &full_context)
                     || strong_match(&singer_romaji, &info.artist)
-                    || (!info_artist_norm.is_empty()
-                        && normalize(&singer_romaji) == info_artist_norm)))
+                    || strong_match(&singer_romaji_plain, &info.artist)))
             || (singer_base.is_ascii()
-                && ((full_romaji != full_context && strong_match(singer_base, &full_romaji))
+                && ((full_romaji != full_context
+                    && (strong_match(singer_base, &full_romaji)
+                        || strong_match(singer_base, &full_romaji_plain)))
                     || (info_artist_romaji != info.artist
-                        && strong_match(singer_base, &info_artist_romaji))))
+                        && (strong_match(singer_base, &info_artist_romaji)
+                            || strong_match(singer_base, &info_artist_romaji_plain)))))
             || (!s_norm.is_empty()
                 && !s_norm.is_ascii()
                 && s_norm.chars().count() >= 2
@@ -739,9 +759,15 @@ mod tests {
         assert_eq!(effective_search_title("21 Guns", None), "21 Guns");
         assert_eq!(effective_search_title("7 Years", None), "7 Years");
         assert_eq!(effective_search_title("365 Days", None), "365 Days");
+        assert_eq!(effective_search_title("3:15 AM", None), "3:15 AM");
+        assert_eq!(effective_search_title("03:15 AM", None), "03:15 AM");
+        assert_eq!(effective_search_title("12:00", None), "12:00");
+        assert_eq!(effective_search_title("3：15", None), "3：15");
         assert_eq!(effective_search_title("合集", Some("05 七里香")), "七里香");
         assert_eq!(effective_search_title("合集", Some("3 - 晴天")), "晴天");
         assert_eq!(effective_search_title("合集", Some("1、晴天")), "晴天");
+        assert_eq!(effective_search_title("合集", Some("3: 晴天")), "晴天");
+        assert_eq!(effective_search_title("合集", Some("01:晴天")), "晴天");
         assert_eq!(effective_search_title("合集", Some("P03 - 晴天")), "晴天");
         assert_eq!(effective_search_title("合集", Some("【P2】晴天")), "晴天");
     }
@@ -822,6 +848,74 @@ mod tests {
         let other_lrclib = cand(LyricsProvider::Lrclib, "ただ君に晴れ", "Someone", Some(198.0));
         assert_eq!(
             score_candidate(&romaji_artist, &kana_title) - score_candidate(&other_lrclib, &kana_title),
+            25
+        );
+
+        // Apostrophe-normalized kana <-> romaji matching ("しんいち" -> "shin'ichi" <-> "Shinichi")
+        // works symmetrically in both artist fields and title contexts.
+        let romaji_artist_info = TrackQueryInfo {
+            title: "夜空".into(),
+            part_title: None,
+            artist: "Shinichi".into(),
+            duration_secs: Some(210.0),
+        };
+        let kana_shinichi = cand(LyricsProvider::NetEase, "夜空", "しんいち", Some(210.0));
+        let unrelated_ne = cand(LyricsProvider::NetEase, "夜空", "Someone", Some(210.0));
+        assert_eq!(
+            score_candidate(&kana_shinichi, &romaji_artist_info)
+                - score_candidate(&unrelated_ne, &romaji_artist_info),
+            25
+        );
+
+        let kana_artist_info = TrackQueryInfo {
+            title: "夜空".into(),
+            part_title: None,
+            artist: "しんいち".into(),
+            duration_secs: Some(210.0),
+        };
+        let romaji_shinichi = cand(LyricsProvider::NetEase, "夜空", "Shinichi", Some(210.0));
+        assert_eq!(
+            score_candidate(&romaji_shinichi, &kana_artist_info)
+                - score_candidate(&unrelated_ne, &kana_artist_info),
+            25
+        );
+
+        let kana_title_shinichi = TrackQueryInfo {
+            title: "しんいち - 夜空".into(),
+            part_title: None,
+            artist: "音乐搬运".into(),
+            duration_secs: Some(210.0),
+        };
+        assert_eq!(
+            score_candidate(&romaji_shinichi, &kana_title_shinichi)
+                - score_candidate(&unrelated_ne, &kana_title_shinichi),
+            25
+        );
+
+        let romaji_title_shinichi = TrackQueryInfo {
+            title: "Shinichi - 夜空".into(),
+            part_title: None,
+            artist: "音乐搬运".into(),
+            duration_secs: Some(210.0),
+        };
+        assert_eq!(
+            score_candidate(&kana_shinichi, &romaji_title_shinichi)
+                - score_candidate(&unrelated_ne, &romaji_title_shinichi),
+            25
+        );
+
+        // Short ASCII artist "Ai" still must not match inside kana-romaji title "あいしてる" ("aishiteru").
+        let aishiteru_info = TrackQueryInfo {
+            title: "あいしてる".into(),
+            part_title: None,
+            artist: "SomeBand".into(),
+            duration_secs: Some(200.0),
+        };
+        let wrong_ai_kana = cand(LyricsProvider::NetEase, "あいしてる", "Ai", Some(200.0));
+        let right_band_kana = cand(LyricsProvider::NetEase, "あいしてる", "SomeBand", Some(200.0));
+        assert_eq!(
+            score_candidate(&right_band_kana, &aishiteru_info)
+                - score_candidate(&wrong_ai_kana, &aishiteru_info),
             25
         );
     }

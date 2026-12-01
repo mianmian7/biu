@@ -463,7 +463,7 @@ impl Renderer {
     fn render_chunk(&mut self, frames: usize) -> &[f32] {
         let frames = frames.min(RENDER_CHUNK_FRAMES);
         let s = &*self.shared;
-        let active = s.output_active.load(Ordering::Relaxed);
+        let active = s.output_active.load(Ordering::Acquire);
         let target = if active && !s.muted.load(Ordering::Relaxed) {
             load_f32(&s.volume_bits)
         } else {
@@ -764,9 +764,11 @@ impl Control {
             Cmd::RateChanged => self.apply_rate_now(),
             Cmd::StreamError(msg) => {
                 log::warn!("[biu-audio] recreating output after stream error: {msg}");
+                let was_playing = self.shared.state() == PlaybackState::Playing;
+                self.shared.output_active.store(false, Ordering::Release);
                 self.drop_output();
-                if self.shared.state() == PlaybackState::Playing {
-                    self.ensure_output();
+                if was_playing {
+                    self.start_output_playing();
                 }
             }
             Cmd::Worker(msg) => self.handle_worker(msg),
@@ -992,6 +994,10 @@ impl Control {
         if self.output.is_some() {
             return;
         }
+        // Disable output consumption before opening/starting a new stream so the callback
+        // cannot drain stale-rate samples before `out_rate` is published and resynced.
+        let was_active = self.shared.output_active.swap(false, Ordering::AcqRel);
+        let worker_before = self.worker.as_ref().map(|w| w.id);
         let device = match self.config.output {
             OutputMode::Null => None,
             OutputMode::Auto => match build_device_output(&self.shared, &self.tx) {
@@ -1020,6 +1026,12 @@ impl Control {
         self.output = Some(output);
         if old_rate != rate {
             self.resync_after_rate_change(old_rate, rate);
+        }
+        if was_active
+            && self.worker.as_ref().map(|w| w.id) == worker_before
+            && self.shared.state() == PlaybackState::Playing
+        {
+            self.shared.output_active.store(true, Ordering::Release);
         }
     }
 
@@ -1878,6 +1890,121 @@ mod tests {
         assert!(
             (0.75..=1.25).contains(&ratio),
             "advanced {advanced}s in {elapsed}s (ratio {ratio})"
+        );
+    }
+
+    #[test]
+    fn stream_error_rebuilds_output_guarded_and_waits_for_loaded_on_worker_restart() {
+        // 1. Fresh renderer with output_active=false must not pop stale samples from the ring.
+        let e_guard = null_engine();
+        let epoch = e_guard.inner.shared.ring.reset(0.0);
+        let stale_samples = vec![0.5f32; 256];
+        assert_eq!(
+            e_guard
+                .inner
+                .shared
+                .ring
+                .push(epoch, &stale_samples, 0.0, 0.01),
+            PushResult::Pushed(256)
+        );
+        e_guard
+            .inner
+            .shared
+            .output_active
+            .store(false, Ordering::Release);
+        let mut renderer = Renderer::new(e_guard.inner.shared.clone(), 22_050);
+        let out = renderer.render_chunk(64);
+        assert!(out.iter().all(|&s| s == 0.0));
+        assert_eq!(
+            e_guard.inner.shared.ring.len(),
+            256,
+            "inactive renderer must not consume stale-rate samples before resync"
+        );
+        drop(e_guard);
+
+        // 2. StreamError with rate change on a growing file restarts worker and waits for Loaded.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream-err-growing.part");
+        let wav = sine_wav(44_100, 2, 44_100 * 6, 440.0);
+        std::fs::write(&path, &wav).unwrap();
+        let src = AudioSource::streaming_file(&path, Some(wav.len() as u64));
+        let e = null_engine();
+        e.play(src, 0.0);
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        let mut rx = e.subscribe_events();
+        e.send(Cmd::SetNullRate(22_050));
+        e.send(Cmd::StreamError("simulated device switch".into()));
+
+        // Wait until out_rate is published and playback returns to Playing after Loaded.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if e.inner.shared.out_rate.load(Ordering::Acquire) == 22_050
+                && e.snapshot().state == PlaybackState::Playing
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
+        assert_eq!(e.snapshot().state, PlaybackState::Playing);
+
+        let mut states = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AudioEvent::StateChanged(st) = ev {
+                states.push(st);
+            }
+        }
+        assert!(
+            states.contains(&PlaybackState::Loading),
+            "expected Loading transition while restarted worker loads, saw {states:?}"
+        );
+        assert_eq!(states.last(), Some(&PlaybackState::Playing));
+
+        let t0 = Instant::now();
+        let p0 = e.snapshot().position_secs;
+        std::thread::sleep(Duration::from_millis(350));
+        let elapsed = t0.elapsed().as_secs_f64();
+        let advanced = e.snapshot().position_secs - p0;
+        let ratio = advanced / elapsed;
+        assert!(
+            (0.75..=1.25).contains(&ratio),
+            "advanced {advanced}s in {elapsed}s (ratio {ratio})"
+        );
+
+        // 3. StreamError with rate change on a seekable track resyncs without losing playback.
+        let e2 = null_engine();
+        e2.play(tone(10.0), 0.0);
+        wait_for(&e2, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        e2.send(Cmd::SetNullRate(22_050));
+        e2.send(Cmd::StreamError("simulated rate change".into()));
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            if e2.inner.shared.out_rate.load(Ordering::Acquire) == 22_050
+                && e2.snapshot().state == PlaybackState::Playing
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(e2.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
+        assert_eq!(e2.snapshot().state, PlaybackState::Playing);
+        assert!(e2.inner.shared.output_active.load(Ordering::Acquire));
+        let t1 = Instant::now();
+        let p1 = e2.snapshot().position_secs;
+        std::thread::sleep(Duration::from_millis(350));
+        let elapsed2 = t1.elapsed().as_secs_f64();
+        let advanced2 = e2.snapshot().position_secs - p1;
+        let ratio2 = advanced2 / elapsed2;
+        assert!(
+            (0.75..=1.25).contains(&ratio2),
+            "advanced {advanced2}s in {elapsed2}s (ratio {ratio2})"
         );
     }
 }

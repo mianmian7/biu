@@ -372,7 +372,7 @@ pub fn clean_track_title(title: &str) -> String {
     output
         .replace(['_', '|', '｜'], " ")
         .split_whitespace()
-        .filter(|tok| !is_bili_id_token(tok.trim_matches(|c: char| !c.is_ascii_alphanumeric())))
+        .filter(|tok| !is_bili_id_token(tok.trim_matches(|c: char| !c.is_alphanumeric())))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -607,6 +607,13 @@ mod tests {
             build_search_queries("【BV1GJ411x7h7】Never Gonna Give You Up av170001")[0],
             "Never Gonna Give You Up"
         );
+        assert_eq!(clean_track_title("恋av12心"), "恋av12心");
+        assert_eq!(
+            clean_track_title("恋av12心 (av170001) [BV1GJ411x7h7]"),
+            "恋av12心"
+        );
+        assert_eq!(clean_track_title("日本語BV1GJ411x7h7"), "日本語BV1GJ411x7h7");
+        assert_eq!(clean_track_title("晴天 av170001."), "晴天");
         assert_eq!(without_trailing_note("Stay feat. Justin Bieber"), "Stay");
         assert_eq!(without_trailing_note("怪物 ft. YOASOBI"), "怪物");
         assert_eq!(without_trailing_note("Feature Film"), "Feature Film");
