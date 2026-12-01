@@ -96,6 +96,7 @@ impl Resampler {
     /// Feed interleaved stereo `input`, appending resampled stereo frames to `out`.
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         debug_assert!(input.len().is_multiple_of(2));
+        let input = &input[..input.len() & !1];
         if !input.is_empty() {
             if !self.primed {
                 // Duplicate the first frame as history so index `pos - 1` always exists.

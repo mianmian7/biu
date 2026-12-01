@@ -882,7 +882,15 @@ impl Control {
     fn start_output_playing(&mut self) {
         self.want_playing = true;
         self.idle_since = None;
+        let worker_before = self.worker.as_ref().map(|w| w.id);
         self.ensure_output();
+        // If reopening output triggered a sample-rate resync that restarted a growing-file
+        // worker, leave the engine in `Loading` (or `Error`) until the new worker reports `Loaded`.
+        if self.worker.as_ref().map(|w| w.id) != worker_before
+            || self.shared.state() == PlaybackState::Error
+        {
+            return;
+        }
         self.shared.output_active.store(true, Ordering::Release);
         self.shared.set_state(PlaybackState::Playing);
     }
@@ -1238,7 +1246,7 @@ fn worker_main(ctx: WorkerCtx) {
                 }
             }
             resampler.set_rate(load_f32(&ctx.shared.rate_bits));
-            resampler.set_output_rate(ctx.shared.out_rate.load(Ordering::Relaxed));
+            resampler.set_output_rate(ctx.shared.out_rate.load(Ordering::Acquire));
             resampler.set_source_rate(dec.sample_rate());
             pending.clear();
             off = 0;
@@ -1826,6 +1834,50 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "seek-back hung behind stalled forward seek"
+        );
+    }
+
+    #[test]
+    fn rate_change_on_reopen_of_growing_file_resumes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing-rate.part");
+        let wav = sine_wav(44_100, 2, 44_100 * 6, 440.0);
+        std::fs::write(&path, &wav).unwrap();
+        // Keep `done = false` so `source.is_growing()` stays true during reopen.
+        let src = AudioSource::streaming_file(&path, Some(wav.len() as u64));
+        let e = null_engine();
+        e.play(src, 0.0);
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        e.pause();
+        wait_for(&e, Duration::from_secs(2), |s| {
+            s.state == PlaybackState::Paused
+        });
+        let start = Instant::now();
+        while e.is_output_open() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "stream not dropped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        e.send(Cmd::SetNullRate(22_050));
+        e.resume();
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
+        assert_eq!(e.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
+        let t0 = Instant::now();
+        let p0 = e.snapshot().position_secs;
+        std::thread::sleep(Duration::from_millis(350));
+        let elapsed = t0.elapsed().as_secs_f64();
+        let advanced = e.snapshot().position_secs - p0;
+        let ratio = advanced / elapsed;
+        assert!(
+            (0.75..=1.25).contains(&ratio),
+            "advanced {advanced}s in {elapsed}s (ratio {ratio})"
         );
     }
 }
