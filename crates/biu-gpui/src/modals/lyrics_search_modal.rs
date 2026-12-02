@@ -109,7 +109,12 @@ impl ModalsHost {
                         ))
                     })
                     .when(state.auto_lyrics_running, |bar| {
-                        bar.child(div().text_xs().text_color(p.text_muted).child("正在声纹对齐…"))
+                        bar.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("正在声纹对齐…"),
+                        )
                     })
                     .when(is_bili_video, |bar| {
                         bar.child(state_button(
@@ -149,7 +154,11 @@ impl ModalsHost {
                     );
                 }
                 root.when(result.items.is_empty(), |c| {
-                    c.child(empty_state("没有找到歌词", "试试缩短关键词或点击「B站CC字幕」", p))
+                    c.child(empty_state(
+                        "没有找到歌词",
+                        "试试缩短关键词或点击「B站CC字幕」",
+                        p,
+                    ))
                 })
                 .children(result.items.iter().enumerate().map(|(i, candidate)| {
                     let selection = candidate.clone();
@@ -198,15 +207,13 @@ impl ModalsHost {
                                 .flex_1()
                                 .gap_0()
                                 .child(div().truncate().child(candidate.title.clone()))
-                                .child(
-                                    div().truncate().text_sm().text_color(p.text_muted).child(
-                                        if candidate.album.is_empty() {
-                                            candidate.artist.clone()
-                                        } else {
-                                            format!("{} · {}", candidate.artist, candidate.album)
-                                        },
-                                    ),
-                                ),
+                                .child(div().truncate().text_sm().text_color(p.text_muted).child(
+                                    if candidate.album.is_empty() {
+                                        candidate.artist.clone()
+                                    } else {
+                                        format!("{} · {}", candidate.artist, candidate.album)
+                                    },
+                                )),
                         )
                         .child(
                             div()

@@ -72,61 +72,63 @@ impl PagesHost {
             )
             .child(filter_bar(input, "筛选", p, cx, Self::filter_follows));
 
-        page("").child(header).child(follows.results.content(
-            p,
-            button("retry", "重试", p)
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_follows(cx))),
-            |result| {
-                column()
-                    .gap_2()
-                    .when(result.items.is_empty(), |c| {
-                        c.child(empty_state("没有找到关注的 UP 主", "", p))
-                    })
-                    .children(result.items.iter().enumerate().map(|(i, user)| {
-                        let mid = user.mid;
-                        let route = Route::UserProfile {
-                            mid,
-                            name: user.name.clone(),
-                        };
-                        let state = state.clone();
-                        div()
-                            .id(("follow-row", i))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .p_3()
-                            .rounded(px(12.0))
-                            .bg(p.surface)
-                            .cursor_pointer()
-                            .hover(move |style| style.bg(p.surface_hover))
-                            .on_click(move |_, _, cx| {
-                                state.update(cx, |s, cx| s.navigate(route.clone(), cx))
-                            })
-                            .child(user_row(&self.state, user, p, cx))
-                            .when(!self.mutating, |row| {
-                                row.child(button(("unfollow", i), "取消关注", p).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.mutate(
-                                            move |s| async move {
-                                                s.bili.modify_relation(mid, 2).await
-                                            },
-                                            "已取消关注",
-                                            Self::refresh_follows,
-                                            cx,
-                                        );
-                                    }),
-                                ))
-                            })
-                    }))
-                    .child(pager(
-                        result,
-                        follows.page,
-                        p,
-                        page_change(cx, Self::load_follows),
-                    ))
-            },
-        ))
+        page("").child(header).child(
+            follows.results.content(
+                p,
+                button("retry", "重试", p)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_follows(cx))),
+                |result| {
+                    column()
+                        .gap_2()
+                        .when(result.items.is_empty(), |c| {
+                            c.child(empty_state("没有找到关注的 UP 主", "", p))
+                        })
+                        .children(result.items.iter().enumerate().map(|(i, user)| {
+                            let mid = user.mid;
+                            let route = Route::UserProfile {
+                                mid,
+                                name: user.name.clone(),
+                            };
+                            let state = state.clone();
+                            div()
+                                .id(("follow-row", i))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .p_3()
+                                .rounded(px(12.0))
+                                .bg(p.surface)
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(p.surface_hover))
+                                .on_click(move |_, _, cx| {
+                                    state.update(cx, |s, cx| s.navigate(route.clone(), cx))
+                                })
+                                .child(user_row(&self.state, user, p, cx))
+                                .when(!self.mutating, |row| {
+                                    row.child(button(("unfollow", i), "取消关注", p).on_click(
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.mutate(
+                                                move |s| async move {
+                                                    s.bili.modify_relation(mid, 2).await
+                                                },
+                                                "已取消关注",
+                                                Self::refresh_follows,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                        }))
+                        .child(pager(
+                            result,
+                            follows.page,
+                            p,
+                            page_change(cx, Self::load_follows),
+                        ))
+                },
+            ),
+        )
     }
 
     fn refresh_follows(&mut self, cx: &mut Context<Self>) {

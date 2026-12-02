@@ -1,4 +1,4 @@
-use biu_core::image_cache::{blur_rgba_240x135, ImageCache, ThumbSize};
+use biu_core::image_cache::{ImageCache, ThumbSize, blur_rgba_240x135};
 use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use qrcode::{Color as QrColor, QrCode};
@@ -198,7 +198,8 @@ impl CoverStore {
 
         self.order.push_back(key.clone());
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(key.clone(), StoredCover { image, bytes });
+        self.entries
+            .insert(key.clone(), StoredCover { image, bytes });
 
         // Enforce per-class limits for large covers and blurred backgrounds first.
         if key.is_large_cover() {
@@ -340,7 +341,10 @@ mod tests {
         store.set_pinned([pinned.clone()]);
         store.insert(epoch, pinned.clone(), dummy_render_image(32, 32));
         for i in 0..(MAX_RENDER_IMAGES + 10) {
-            let key = CoverKey::thumb(format!("https://i0.hdslb.com/item-{i}.jpg"), ThumbSize::Card);
+            let key = CoverKey::thumb(
+                format!("https://i0.hdslb.com/item-{i}.jpg"),
+                ThumbSize::Card,
+            );
             store.insert(epoch, key, dummy_render_image(32, 32));
         }
         assert!(store.get(&pinned).is_some());

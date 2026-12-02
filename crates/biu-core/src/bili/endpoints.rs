@@ -41,9 +41,9 @@ impl BiliClient {
                 if let Some(raw_url) = data["url"].as_str()
                     && let Ok(parsed) = Url::parse(raw_url)
                 {
-                    let expires = parsed
-                        .query_pairs()
-                        .find_map(|(k, v)| (k == "Expires").then(|| v.parse::<u64>().ok()).flatten());
+                    let expires = parsed.query_pairs().find_map(|(k, v)| {
+                        (k == "Expires").then(|| v.parse::<u64>().ok()).flatten()
+                    });
                     for (k, v) in parsed.query_pairs() {
                         if matches!(
                             k.as_ref(),
@@ -324,8 +324,7 @@ impl BiliClient {
                     return None;
                 }
                 let lan = field(sub, &["lan"]).to_ascii_lowercase();
-                let is_ai = number(&sub["ai_type"]).unwrap_or(0) > 0
-                    || lan.starts_with("ai-");
+                let is_ai = number(&sub["ai_type"]).unwrap_or(0) > 0 || lan.starts_with("ai-");
                 let lang_score = if lan.contains("zh") {
                     30
                 } else if lan.contains("ja") || lan.contains("jp") {
@@ -349,10 +348,7 @@ impl BiliClient {
             raw_url.to_owned()
         };
         let parsed = Url::parse(&url_str)?;
-        ensure!(
-            is_bili_api_url_allowed(&parsed),
-            "disallowed subtitle host"
-        );
+        ensure!(is_bili_api_url_allowed(&parsed), "disallowed subtitle host");
         let body = fetch_body(self.client().get(parsed)).await?;
         let mut lines: Vec<LyricLine> = list(&body["body"])
             .iter()

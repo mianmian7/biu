@@ -126,11 +126,15 @@ impl PagesHost {
         } else {
             state
                 .covers
-                .get(&CoverKey::thumb(hero_cover_url.to_string(), ThumbSize::Card))
+                .get(&CoverKey::thumb(
+                    hero_cover_url.to_string(),
+                    ThumbSize::Card,
+                ))
                 .or_else(|| {
-                    state
-                        .covers
-                        .get(&CoverKey::thumb(hero_cover_url.to_string(), ThumbSize::Tiny))
+                    state.covers.get(&CoverKey::thumb(
+                        hero_cover_url.to_string(),
+                        ThumbSize::Tiny,
+                    ))
                 })
         };
 
@@ -150,12 +154,13 @@ impl PagesHost {
             .items_end()
             .gap_6()
             .pb_2()
-            .child(
-                div()
-                    .rounded(px(14.0))
-                    .shadow_xl()
-                    .child(cover_box(hero_cover, px(152.0), px(152.0), px(14.0), p)),
-            )
+            .child(div().rounded(px(14.0)).shadow_xl().child(cover_box(
+                hero_cover,
+                px(152.0),
+                px(152.0),
+                px(14.0),
+                p,
+            )))
             .child(
                 div()
                     .flex_1()
@@ -224,24 +229,27 @@ impl PagesHost {
                                                 "下载本页音频",
                                                 p,
                                             )
-                                            .on_click(move |_, _, cx| {
-                                                let count = tracks_dl.len();
-                                                st.update(cx, |s, cx| {
-                                                    let runtime = s.services.rt.handle().clone();
-                                                    let _guard = runtime.enter();
-                                                    for t in &tracks_dl {
-                                                        let _ = s.services.downloads.queue(
-                                                            t.clone(),
-                                                            DownloadFormat::Native,
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    let count = tracks_dl.len();
+                                                    st.update(cx, |s, cx| {
+                                                        let runtime =
+                                                            s.services.rt.handle().clone();
+                                                        let _guard = runtime.enter();
+                                                        for t in &tracks_dl {
+                                                            let _ = s.services.downloads.queue(
+                                                                t.clone(),
+                                                                DownloadFormat::Native,
+                                                            );
+                                                        }
+                                                        s.show_toast(
+                                                            format!("已添加 {count} 首到下载队列"),
+                                                            false,
+                                                            cx,
                                                         );
-                                                    }
-                                                    s.show_toast(
-                                                        format!("已添加 {count} 首到下载队列"),
-                                                        false,
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
+                                                    });
+                                                },
+                                            ),
                                         )
                                     })
                                     .when_some(owned.clone(), |bar, folder| {
@@ -253,39 +261,44 @@ impl PagesHost {
                                                 "修改信息",
                                                 p,
                                             )
-                                            .on_click(move |_, _, cx| {
-                                                st.update(cx, |s, cx| {
-                                                    s.open_modal(
-                                                        ActiveModal::FavFolderEdit {
-                                                            folder: Some(folder.clone()),
-                                                        },
-                                                        cx,
-                                                    )
-                                                });
-                                            }),
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    st.update(cx, |s, cx| {
+                                                        s.open_modal(
+                                                            ActiveModal::FavFolderEdit {
+                                                                folder: Some(folder.clone()),
+                                                            },
+                                                            cx,
+                                                        )
+                                                    });
+                                                },
+                                            ),
                                         )
-                                        .when(!self.mutating, |b| {
-                                            b.child(
-                                                icon_pill_button(
-                                                    "clean-invalid",
-                                                    IconName::Trash,
-                                                    "清除失效",
-                                                    p,
+                                        .when(
+                                            !self.mutating,
+                                            |b| {
+                                                b.child(
+                                                    icon_pill_button(
+                                                        "clean-invalid",
+                                                        IconName::Trash,
+                                                        "清除失效",
+                                                        p,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.mutate(
+                                                            move |s| async move {
+                                                                s.bili
+                                                                    .clean_fav_resources(folder_id)
+                                                                    .await
+                                                            },
+                                                            "已清除失效内容",
+                                                            Self::refresh_collection,
+                                                            cx,
+                                                        );
+                                                    })),
                                                 )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.mutate(
-                                                        move |s| async move {
-                                                            s.bili
-                                                                .clean_fav_resources(folder_id)
-                                                                .await
-                                                        },
-                                                        "已清除失效内容",
-                                                        Self::refresh_collection,
-                                                        cx,
-                                                    );
-                                                })),
-                                            )
-                                        })
+                                            },
+                                        )
                                     }),
                             )
                             .child(
@@ -404,24 +417,22 @@ impl PagesHost {
                                                         "移出收藏夹",
                                                         p,
                                                     )
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.stop_propagation();
-                                                            this.mutate(
-                                                                move |s| async move {
-                                                                    s.bili
-                                                                        .batch_del_fav_resources(
-                                                                            folder_id,
-                                                                            &[resource],
-                                                                        )
-                                                                        .await
-                                                                },
-                                                                "已移出收藏夹",
-                                                                Self::refresh_collection,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.mutate(
+                                                            move |s| async move {
+                                                                s.bili
+                                                                    .batch_del_fav_resources(
+                                                                        folder_id,
+                                                                        &[resource],
+                                                                    )
+                                                                    .await
+                                                            },
+                                                            "已移出收藏夹",
+                                                            Self::refresh_collection,
+                                                            cx,
+                                                        );
+                                                    })),
                                                 )
                                             })
                                         },

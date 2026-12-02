@@ -227,32 +227,34 @@ impl PagesHost {
         page("")
             .child(header)
             .when_some(author_strip, |d, strip| d.child(strip))
-            .child(self.data.dynamics.results.content(
-                p,
-                button("retry", "重试", p)
-                    .on_click(cx.listener(|this, _, _, cx| this.load_dynamics(true, cx))),
-                |result| {
-                    column()
-                        .gap_4()
-                        .child(track_collection(
-                            &self.state,
-                            &result.items,
-                            content_width,
-                            p,
-                            cx,
-                        ))
-                        .when(result.next_offset.is_some(), |c| {
-                            c.child(
-                                div().w_full().pt_2().flex().justify_center().child(
-                                    icon_pill_button("more", IconName::Plus, "加载更多", p)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.load_dynamics(true, cx)
-                                        })),
-                                ),
-                            )
-                        })
-                },
-            ))
+            .child(
+                self.data.dynamics.results.content(
+                    p,
+                    button("retry", "重试", p)
+                        .on_click(cx.listener(|this, _, _, cx| this.load_dynamics(true, cx))),
+                    |result| {
+                        column()
+                            .gap_4()
+                            .child(track_collection(
+                                &self.state,
+                                &result.items,
+                                content_width,
+                                p,
+                                cx,
+                            ))
+                            .when(result.next_offset.is_some(), |c| {
+                                c.child(
+                                    div().w_full().pt_2().flex().justify_center().child(
+                                        icon_pill_button("more", IconName::Plus, "加载更多", p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.load_dynamics(true, cx)
+                                            })),
+                                    ),
+                                )
+                            })
+                    },
+                ),
+            )
     }
 }
 

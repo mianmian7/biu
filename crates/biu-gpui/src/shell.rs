@@ -205,16 +205,16 @@ impl Render for TopLyricsView {
                 &s.lyrics.lines,
                 (s.snapshot.position_secs + s.lyrics_offset_secs).max(0.0),
             )
-                .and_then(|i| s.lyrics.lines.get(i))
-                .filter(|l| !l.text.trim().is_empty())
-                .map(|l| {
-                    let tr = if s.settings.show_top_lyrics_translation {
-                        l.translation.clone().filter(|t| !t.trim().is_empty())
-                    } else {
-                        None
-                    };
-                    (l.text.clone(), tr)
-                })
+            .and_then(|i| s.lyrics.lines.get(i))
+            .filter(|l| !l.text.trim().is_empty())
+            .map(|l| {
+                let tr = if s.settings.show_top_lyrics_translation {
+                    l.translation.clone().filter(|t| !t.trim().is_empty())
+                } else {
+                    None
+                };
+                (l.text.clone(), tr)
+            })
         } else {
             None
         };
@@ -312,15 +312,15 @@ impl MainShell {
         subs.push(cx.observe_in(&state, window, |this, state, window, cx| {
             let (ui_ver, avatar_loaded, route_query) = {
                 let s = state.read(cx);
-                let avatar_loaded = s
-                    .user
-                    .as_ref()
-                    .filter(|u| !u.face.is_empty())
-                    .is_some_and(|u| {
-                        s.covers
-                            .get(&CoverKey::thumb(u.face.clone(), ThumbSize::Avatar))
-                            .is_some()
-                    });
+                let avatar_loaded =
+                    s.user
+                        .as_ref()
+                        .filter(|u| !u.face.is_empty())
+                        .is_some_and(|u| {
+                            s.covers
+                                .get(&CoverKey::thumb(u.face.clone(), ThumbSize::Avatar))
+                                .is_some()
+                        });
                 let route_query = match &s.route {
                     Route::Search { query } => Some(query.clone()),
                     _ => None,
@@ -351,8 +351,10 @@ impl MainShell {
             this.sync_component_theme(window, cx);
             cx.notify();
         }));
-        subs.push(
-            cx.subscribe_in(&search, window, |this, input, ev: &InputEvent, window, cx| {
+        subs.push(cx.subscribe_in(
+            &search,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
                 let raw = input.read(cx).value().trim().to_string();
                 match ev {
                     InputEvent::Focus => {
@@ -381,8 +383,8 @@ impl MainShell {
                     }
                     InputEvent::Blur => {}
                 }
-            }),
-        );
+            },
+        ));
 
         let st = state.clone();
         window.on_window_should_close(cx, move |window, cx| {
@@ -865,7 +867,12 @@ impl MainShell {
                     })
                     .collect::<Vec<_>>()
             };
-            div().flex().flex_col().gap_0p5().child(header).children(rows)
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(header)
+                .children(rows)
         };
 
         let collapse_bar = div()
@@ -1189,11 +1196,7 @@ impl MainShell {
             .into_any_element()
     }
 
-    fn render_search_dropdown(
-        &self,
-        p: BiuPalette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    fn render_search_dropdown(&self, p: BiuPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.search_open {
             return None;
         }
@@ -1258,60 +1261,56 @@ impl MainShell {
                                 })),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .children(history.into_iter().enumerate().map(|(i, term)| {
-                            let search_term = term.clone();
-                            let del_term = term.clone();
-                            let st_del = self.state.clone();
-                            div()
-                                .id(("top-hist-chip", i))
-                                .h(px(26.0))
-                                .pl_2p5()
-                                .pr_1p5()
-                                .max_w(px(160.0))
-                                .rounded_full()
-                                .bg(p.surface)
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.surface_hover))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.submit_top_search(search_term.clone(), window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(p.text_muted)
-                                        .truncate()
-                                        .child(term),
-                                )
-                                .child(
-                                    div()
-                                        .id(("top-hist-del", i))
-                                        .size(px(16.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(move |s| s.bg(p.surface_active))
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            st_del.update(cx, |s, cx| {
-                                                s.remove_search_history(&del_term, cx);
-                                            });
-                                        })
-                                        .child(icon(IconName::X, 10.0, p.text_dim)),
-                                )
-                        })),
-                );
+                .child(div().flex().flex_wrap().gap_1p5().children(
+                    history.into_iter().enumerate().map(|(i, term)| {
+                        let search_term = term.clone();
+                        let del_term = term.clone();
+                        let st_del = self.state.clone();
+                        div()
+                            .id(("top-hist-chip", i))
+                            .h(px(26.0))
+                            .pl_2p5()
+                            .pr_1p5()
+                            .max_w(px(160.0))
+                            .rounded_full()
+                            .bg(p.surface)
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_top_search(search_term.clone(), window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .truncate()
+                                    .child(term),
+                            )
+                            .child(
+                                div()
+                                    .id(("top-hist-del", i))
+                                    .size(px(16.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(move |s| s.bg(p.surface_active))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        st_del.update(cx, |s, cx| {
+                                            s.remove_search_history(&del_term, cx);
+                                        });
+                                    })
+                                    .child(icon(IconName::X, 10.0, p.text_dim)),
+                            )
+                    }),
+                ));
         }
 
         if !suggestions.is_empty() {
@@ -1327,44 +1326,40 @@ impl MainShell {
                         .text_color(p.text_dim)
                         .child("搜索建议"),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .children(suggestions.into_iter().enumerate().map(|(i, term)| {
-                            let active = active_idx == Some(i);
-                            let chosen = term.clone();
-                            div()
-                                .id(("top-suggest-item", i))
-                                .h(px(34.0))
-                                .px_2p5()
-                                .rounded(px(8.0))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .cursor_pointer()
-                                .when(active, |d| d.bg(p.accent_soft))
-                                .when(!active, |d| d.hover(move |s| s.bg(p.surface_hover)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.submit_top_search(chosen.clone(), window, cx);
-                                }))
-                                .child(icon(
-                                    IconName::Search,
-                                    13.0,
-                                    if active { p.accent } else { p.text_dim },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .text_color(if active { p.accent } else { p.text })
-                                        .truncate()
-                                        .child(term),
-                                )
-                        })),
-                );
+                .child(div().flex().flex_col().gap_0p5().children(
+                    suggestions.into_iter().enumerate().map(|(i, term)| {
+                        let active = active_idx == Some(i);
+                        let chosen = term.clone();
+                        div()
+                            .id(("top-suggest-item", i))
+                            .h(px(34.0))
+                            .px_2p5()
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .when(active, |d| d.bg(p.accent_soft))
+                            .when(!active, |d| d.hover(move |s| s.bg(p.surface_hover)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_top_search(chosen.clone(), window, cx);
+                            }))
+                            .child(icon(
+                                IconName::Search,
+                                13.0,
+                                if active { p.accent } else { p.text_dim },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(if active { p.accent } else { p.text })
+                                    .truncate()
+                                    .child(term),
+                            )
+                    }),
+                ));
         } else if !query.is_empty() {
             if has_history {
                 panel = panel.child(div().h(px(1.0)).w_full().bg(p.border));
@@ -1521,7 +1516,12 @@ impl MainShell {
         let (headline, detail, release_url, action_el, dismissible) = match &s.update_state {
             UpdateState::Available(info) => {
                 let ver_tag = if info.channel.as_str() == "nightly" && !info.commit.is_empty() {
-                    format!("v{} ({} · {})", info.version, info.channel.label(), &info.commit[..info.commit.len().min(7)])
+                    format!(
+                        "v{} ({} · {})",
+                        info.version,
+                        info.channel.label(),
+                        &info.commit[..info.commit.len().min(7)]
+                    )
                 } else {
                     format!("v{} ({})", info.version, info.channel.label())
                 };
@@ -1547,7 +1547,12 @@ impl MainShell {
                     .into_any_element();
                 (
                     format!("发现新版本 Biu {ver_tag}"),
-                    info.notes.lines().next().unwrap_or("已准备好无缝更新包").trim().to_string(),
+                    info.notes
+                        .lines()
+                        .next()
+                        .unwrap_or("已准备好无缝更新包")
+                        .trim()
+                        .to_string(),
                     Some(info.release_url.clone()),
                     btn,
                     true,
@@ -1560,7 +1565,12 @@ impl MainShell {
             } => {
                 let pct = total
                     .filter(|t| *t > 0)
-                    .map(|t| format!("{:.0}%", (*downloaded as f64 / t as f64 * 100.0).clamp(0.0, 100.0)))
+                    .map(|t| {
+                        format!(
+                            "{:.0}%",
+                            (*downloaded as f64 / t as f64 * 100.0).clamp(0.0, 100.0)
+                        )
+                    })
                     .unwrap_or_else(|| format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0)));
                 let pill = div()
                     .h(px(26.0))
@@ -1674,9 +1684,7 @@ impl MainShell {
                             .justify_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.surface_hover))
-                            .on_click(on_state(&self.state, |s, cx| {
-                                s.dismiss_update_banner(cx)
-                            }))
+                            .on_click(on_state(&self.state, |s, cx| s.dismiss_update_banner(cx)))
                             .child(icon(IconName::X, 13.0, p.text_dim)),
                     )
                 })
@@ -1789,30 +1797,25 @@ impl Render for MainShell {
             .bg(p.bg)
             .text_color(p.text)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(sidebar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .bg(p.bg)
-                            .child(header)
-                            .when_some(update_banner, |d, b| d.child(b))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .overflow_hidden()
-                                    .child(self.pages.clone()),
-                            ),
-                    ),
+                div().flex_1().min_h_0().flex().child(sidebar).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .bg(p.bg)
+                        .child(header)
+                        .when_some(update_banner, |d, b| d.child(b))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(self.pages.clone()),
+                        ),
+                ),
             )
             .child(self.player_bar.clone())
             .when_some(search_dropdown, |d, sd| d.child(sd))

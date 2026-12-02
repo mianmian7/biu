@@ -1,17 +1,15 @@
-use crate::image_loader::{fetch_render_image, CoverKey, CoverStore};
+use crate::image_loader::{CoverKey, CoverStore, fetch_render_image};
 use crate::theme::BiuPalette;
 use biu_audio::{
     AudioEngine, AudioEvent, AudioSource, MediaControlAction, MediaControlsBridge,
     MediaControlsConfig, PlayQueue, PlaybackSnapshot, PlaybackState, SPECTRUM_BARS,
 };
-use biu_core::auto_lyrics::{format_lrc, run_auto_lyrics, AutoLyrics};
+use biu_core::auto_lyrics::{AutoLyrics, format_lrc, run_auto_lyrics};
 use biu_core::bili::BiliClient;
 use biu_core::download::{DownloadFormat, DownloadManager};
 use biu_core::image_cache::{ImageCache, ThumbSize};
-use biu_core::lyrics::matcher::{
-    SMART_MATCHER_VERSION, auto_match_lyrics, effective_search_title,
-};
-use biu_core::lyrics::{load_cached_lyrics, save_cached_lyrics, CachedLyrics, LyricsClient};
+use biu_core::lyrics::matcher::{SMART_MATCHER_VERSION, auto_match_lyrics, effective_search_title};
+use biu_core::lyrics::{CachedLyrics, LyricsClient, load_cached_lyrics, save_cached_lyrics};
 use biu_core::media_cache::{MediaCache, PreparedAudio};
 use biu_core::store::Store;
 use biu_core::updater::{
@@ -239,9 +237,10 @@ impl Services {
         let audio = AudioEngine::new();
 
         if let Ok(settings) = store.app_settings()
-            && !settings.ffmpeg_path.trim().is_empty() {
-                audio.set_ffmpeg_path(Some(PathBuf::from(settings.ffmpeg_path.trim())));
-            }
+            && !settings.ffmpeg_path.trim().is_empty()
+        {
+            audio.set_ffmpeg_path(Some(PathBuf::from(settings.ffmpeg_path.trim())));
+        }
 
         let (media_controls, media_control_rx) =
             MediaControlsBridge::new(MediaControlsConfig::default());
@@ -538,7 +537,9 @@ impl AppState {
 
     pub fn toggle_full_screen(&mut self, cx: &mut Context<Self>) {
         self.is_full_screen = !self.is_full_screen;
-        self.services.audio.set_waveform_enabled(self.is_full_screen);
+        self.services
+            .audio
+            .set_waveform_enabled(self.is_full_screen);
         if self.is_full_screen
             && let Some(track) = self.current_track().cloned()
             && !track.cover.is_empty()
@@ -880,9 +881,7 @@ impl AppState {
     pub fn check_for_updates(&mut self, silent: bool, cx: &mut Context<Self>) {
         if matches!(
             self.update_state,
-            UpdateState::Checking
-                | UpdateState::Downloading { .. }
-                | UpdateState::Installing(_)
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Installing(_)
         ) {
             return;
         }
@@ -1108,7 +1107,8 @@ impl AppState {
             && !self.lyrics.lines.is_empty()
         {
             let (primary_key, _) = lyrics_cache_keys(track);
-            let cached = lyrics_data_to_cached(&self.lyrics, self.lyrics_offset_secs * 1000.0, true);
+            let cached =
+                lyrics_data_to_cached(&self.lyrics, self.lyrics_offset_secs * 1000.0, true);
             let _ = save_cached_lyrics(&self.services.store, &primary_key, &cached, true);
         }
         self.show_toast(
@@ -1217,7 +1217,11 @@ impl AppState {
                 match res {
                     Ok(Ok(())) => {
                         state.show_toast(
-                            if target_like { "已点赞" } else { "已取消点赞" },
+                            if target_like {
+                                "已点赞"
+                            } else {
+                                "已取消点赞"
+                            },
                             false,
                             cx,
                         );
@@ -1593,7 +1597,11 @@ impl AppState {
                                     cx,
                                 );
                             } else {
-                                state.show_toast("未找到匹配歌词，可尝试手动搜索或声纹对齐", true, cx);
+                                state.show_toast(
+                                    "未找到匹配歌词，可尝试手动搜索或声纹对齐",
+                                    true,
+                                    cx,
+                                );
                             }
                         }
                     }
@@ -1759,7 +1767,9 @@ impl AppState {
                 return;
             }
         };
-        let token = self.lyrics_request.begin_auto_align(self.playback_request.id);
+        let token = self
+            .lyrics_request
+            .begin_auto_align(self.playback_request.id);
         self.auto_lyrics_running = true;
         self.lyrics_loading = false;
         self.show_toast("正在执行声纹自动对齐歌词…", false, cx);
@@ -1809,12 +1819,8 @@ impl AppState {
                 match res {
                     Ok(Ok(aligned)) => {
                         let cached = lyrics_data_to_cached(&aligned.lyrics, 0.0, false);
-                        let _ = save_cached_lyrics(
-                            &state.services.store,
-                            &primary_key,
-                            &cached,
-                            false,
-                        );
+                        let _ =
+                            save_cached_lyrics(&state.services.store, &primary_key, &cached, false);
                         state.lyrics_loading = false;
                         state.lyrics = aligned.lyrics;
                         state.lyrics_offset_secs = 0.0;
@@ -1999,8 +2005,9 @@ impl AppState {
                             PlaybackState::Idle | PlaybackState::Stopped => {
                                 state.services.media_controls.set_stopped()
                             }
-                            PlaybackState::Loading | PlaybackState::Ended | PlaybackState::Error => {
-                            }
+                            PlaybackState::Loading
+                            | PlaybackState::Ended
+                            | PlaybackState::Error => {}
                         }
                         state.last_mc_state = Some(state.snapshot.state);
                     }
@@ -2043,10 +2050,9 @@ impl AppState {
 
 fn lyrics_cache_keys(track: &TrackItem) -> (String, Option<String>) {
     match &track.source {
-        TrackSource::BiliVideo { bvid, cid, .. } if *cid > 0 => (
-            format!("{bvid}-{cid}"),
-            Some(track.id.clone()),
-        ),
+        TrackSource::BiliVideo { bvid, cid, .. } if *cid > 0 => {
+            (format!("{bvid}-{cid}"), Some(track.id.clone()))
+        }
         _ => (track.id.clone(), None),
     }
 }
@@ -2208,7 +2214,12 @@ async fn resolve_audio_source(
     quality: biu_core::AudioQuality,
     report_history: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<(AudioSource, Option<PreparedAudio>, Option<PathBuf>, Option<String>)> {
+) -> anyhow::Result<(
+    AudioSource,
+    Option<PreparedAudio>,
+    Option<PathBuf>,
+    Option<String>,
+)> {
     let is_cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
     if is_cancelled() {
         anyhow::bail!("playback resolve cancelled");
@@ -2377,10 +2388,8 @@ mod tests {
         fn new(label: &str) -> Self {
             static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "biu-gpui-test-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let path = std::env::temp_dir()
+                .join(format!("biu-gpui-test-{label}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
@@ -2615,7 +2624,13 @@ mod tests {
         // Stale alignment completion must be rejected and must NOT overwrite cache.
         assert!(!commit_lyrics_if_active(&mut req, align_token, 1, true));
         let stored = load_cached_lyrics(&store, key).unwrap().unwrap();
-        assert!(stored.lyrics.as_deref().unwrap().contains("chosen manually"));
+        assert!(
+            stored
+                .lyrics
+                .as_deref()
+                .unwrap()
+                .contains("chosen manually")
+        );
 
         // Playback generation mismatch alone also rejects auto-alignment even for the same track.
         let align_gen1 = req.begin_auto_align(1);

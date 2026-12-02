@@ -168,12 +168,7 @@ impl PagesHost {
         );
     }
 
-    pub(super) fn search_view(
-        &self,
-        p: BiuPalette,
-        content_width: f32,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(super) fn search_view(&self, p: BiuPalette, content_width: f32, cx: &Context<Self>) -> Div {
         let search = &self.data.search;
         let state = self.state.read(cx);
         let grid = is_grid_mode(state);
@@ -361,12 +356,10 @@ impl PagesHost {
             );
         }
 
-        let sort_bar = if search.users {
-            toolbar().children(
-                USER_ORDERS
-                    .iter()
-                    .enumerate()
-                    .map(|(index, &(id, title, _, _))| {
+        let sort_bar =
+            if search.users {
+                toolbar().children(USER_ORDERS.iter().enumerate().map(
+                    |(index, &(id, title, _, _))| {
                         let active = index == search.user_order;
                         div()
                             .id(id)
@@ -396,41 +389,46 @@ impl PagesHost {
                                 this.data.search.user_order = index;
                                 this.load_search(1, cx);
                             }))
-                    }),
-            )
-        } else {
-            toolbar().children(VIDEO_ORDERS.iter().enumerate().map(|(index, &(id, title))| {
-                let active = index == search.order;
-                div()
-                    .id(id)
-                    .h(px(28.0))
-                    .px_3()
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active { p.accent } else { p.text_muted })
-                    .bg(if active {
-                        p.accent_soft
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .cursor_pointer()
-                    .when(!active, |d| {
-                        d.hover(move |s| s.bg(p.surface_hover).text_color(p.text))
-                    })
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.data.search.order = index;
-                        this.load_search(1, cx);
-                    }))
-            }))
-        };
+                    },
+                ))
+            } else {
+                toolbar().children(
+                    VIDEO_ORDERS
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &(id, title))| {
+                            let active = index == search.order;
+                            div()
+                                .id(id)
+                                .h(px(28.0))
+                                .px_3()
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .text_xs()
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { p.accent } else { p.text_muted })
+                                .bg(if active {
+                                    p.accent_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .cursor_pointer()
+                                .when(!active, |d| {
+                                    d.hover(move |s| s.bg(p.surface_hover).text_color(p.text))
+                                })
+                                .child(title)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.data.search.order = index;
+                                    this.load_search(1, cx);
+                                }))
+                        }),
+                )
+            };
 
         let controls = div()
             .w_full()
@@ -472,9 +470,7 @@ impl PagesHost {
                                         .text_color(if active { p.text } else { p.text_muted })
                                         .cursor_pointer()
                                         .when(active, |d| d.bg(p.surface_active))
-                                        .when(!active, |d| {
-                                            d.hover(move |s| s.text_color(p.text))
-                                        })
+                                        .when(!active, |d| d.hover(move |s| s.text_color(p.text)))
                                         .child(title)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.data.search.users = users;
@@ -551,11 +547,13 @@ impl PagesHost {
                                         p,
                                     )
                                     .tip(format!("将本页全部 {count} 首加入播放列表"))
-                                    .on_click(move |_, _, cx| {
-                                        st_append.update(cx, |s, cx| {
-                                            s.append_to_queue(append_list.clone(), cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            st_append.update(cx, |s, cx| {
+                                                s.append_to_queue(append_list.clone(), cx);
+                                            });
+                                        },
+                                    ),
                                 )
                                 .child(
                                     primary_button(
@@ -565,11 +563,13 @@ impl PagesHost {
                                         p,
                                     )
                                     .tip(format!("立即播放本页全部 {count} 首"))
-                                    .on_click(move |_, _, cx| {
-                                        st_play.update(cx, |s, cx| {
-                                            s.play_queue(play_list.clone(), 0, cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            st_play.update(cx, |s, cx| {
+                                                s.play_queue(play_list.clone(), 0, cx);
+                                            });
+                                        },
+                                    ),
                                 )
                         })
                         .child(display_mode_toggle(
@@ -628,14 +628,8 @@ impl PagesHost {
                                 mid,
                                 name: user.name.clone(),
                             };
-                            let fans = user
-                                .extra
-                                .get("fans")
-                                .and_then(serde_json::Value::as_u64);
-                            let level = user
-                                .extra
-                                .get("level")
-                                .and_then(serde_json::Value::as_u64);
+                            let fans = user.extra.get("fans").and_then(serde_json::Value::as_u64);
+                            let level = user.extra.get("level").and_then(serde_json::Value::as_u64);
                             let st = self.state.clone();
                             div()
                                 .id(("search-user", i))
@@ -686,23 +680,25 @@ impl PagesHost {
                                             "关注",
                                             p,
                                         )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if this.account.is_none() {
-                                                this.state.update(cx, |s, cx| {
-                                                    s.open_modal(ActiveModal::Login, cx)
-                                                });
-                                                return;
-                                            }
-                                            this.mutate(
-                                                move |s| async move {
-                                                    s.bili.modify_relation(mid, 1).await
-                                                },
-                                                "已关注",
-                                                |_, _| {},
-                                                cx,
-                                            );
-                                        })),
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if this.account.is_none() {
+                                                    this.state.update(cx, |s, cx| {
+                                                        s.open_modal(ActiveModal::Login, cx)
+                                                    });
+                                                    return;
+                                                }
+                                                this.mutate(
+                                                    move |s| async move {
+                                                        s.bili.modify_relation(mid, 1).await
+                                                    },
+                                                    "已关注",
+                                                    |_, _| {},
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
                                     )
                                 })
                         }))

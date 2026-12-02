@@ -758,10 +758,7 @@ mod tests {
 
         let mixed = format!("{amps}&amp;&lt;&#x27;&notanentity;&#1234567890123;");
         let mixed_out = unescape_html(&mixed);
-        assert_eq!(
-            mixed_out,
-            format!("{amps}&<'&notanentity;&#1234567890123;")
-        );
+        assert_eq!(mixed_out, format!("{amps}&<'&notanentity;&#1234567890123;"));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "unescape_html took too long: {:?}",

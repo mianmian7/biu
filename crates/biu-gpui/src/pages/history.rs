@@ -176,13 +176,21 @@ impl PagesHost {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_xs().text_color(p.text_muted).child("记录播放历史"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("记录播放历史"),
+                            )
                             .child(
                                 Switch::new("history-report-switch")
                                     .checked(report_history)
                                     .on_click(move |val, _, cx| {
                                         st_report.update(cx, |s, cx| {
-                                            s.update_settings(|st| st.report_play_history = *val, cx)
+                                            s.update_settings(
+                                                |st| st.report_play_history = *val,
+                                                cx,
+                                            )
                                         });
                                     }),
                             ),
@@ -194,11 +202,8 @@ impl PagesHost {
                         p,
                         |this, _, cx| {
                             if let Some(Ok(res)) = this.data.history.results.result.as_ref() {
-                                let tracks: Vec<TrackItem> = res
-                                    .items
-                                    .iter()
-                                    .filter_map(|i| i.track.clone())
-                                    .collect();
+                                let tracks: Vec<TrackItem> =
+                                    res.items.iter().filter_map(|i| i.track.clone()).collect();
                                 this.prefetch_tracks(&tracks, cx);
                             }
                         },
@@ -207,87 +212,91 @@ impl PagesHost {
                     .child(clear_control),
             );
 
-        page("").child(header).child(history.results.content(
-            p,
-            button("retry", "重试", p)
-                .on_click(cx.listener(|this, _, _, cx| this.load_history(cx))),
-            |result| {
-                if result.items.is_empty() {
-                    return empty_state("没有历史记录", "", p);
-                }
-                let tracks: Vec<TrackItem> = result
-                    .items
-                    .iter()
-                    .filter_map(|item| item.track.clone())
-                    .collect();
-                column()
-                    .gap_4()
-                    .when(!tracks.is_empty(), |c| {
-                        c.child(play_all(&self.state, &tracks, p))
-                    })
-                    .child(if grid {
-                        track_grid(&self.state, &tracks, content_width, p, cx)
-                    } else {
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(track_list_header(p))
-                            .children(result.items.iter().enumerate().map(|(i, item)| {
-                                let row = if let Some(track) = &item.track {
-                                    track_row(&self.state, i, track, p, cx)
-                                } else {
-                                    div()
-                                        .id(("hist-plain", i))
-                                        .h(px(52.0))
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .rounded(px(10.0))
-                                        .hover(move |s| s.bg(p.surface_hover))
-                                        .child(div().text_sm().truncate().child(item.title.clone()))
-                                };
-                                let kid = item.kid.clone();
-                                row.when(!kid.is_empty() && !self.mutating, |row| {
-                                    row.child(
-                                        compact_icon_btn(
-                                            ("del-hist", i),
-                                            IconName::Trash,
-                                            "删除记录",
-                                            p,
+        page("").child(header).child(
+            history.results.content(
+                p,
+                button("retry", "重试", p)
+                    .on_click(cx.listener(|this, _, _, cx| this.load_history(cx))),
+                |result| {
+                    if result.items.is_empty() {
+                        return empty_state("没有历史记录", "", p);
+                    }
+                    let tracks: Vec<TrackItem> = result
+                        .items
+                        .iter()
+                        .filter_map(|item| item.track.clone())
+                        .collect();
+                    column()
+                        .gap_4()
+                        .when(!tracks.is_empty(), |c| {
+                            c.child(play_all(&self.state, &tracks, p))
+                        })
+                        .child(if grid {
+                            track_grid(&self.state, &tracks, content_width, p, cx)
+                        } else {
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(track_list_header(p))
+                                .children(result.items.iter().enumerate().map(|(i, item)| {
+                                    let row = if let Some(track) = &item.track {
+                                        track_row(&self.state, i, track, p, cx)
+                                    } else {
+                                        div()
+                                            .id(("hist-plain", i))
+                                            .h(px(52.0))
+                                            .px_3()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .rounded(px(10.0))
+                                            .hover(move |s| s.bg(p.surface_hover))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child(item.title.clone()),
+                                            )
+                                    };
+                                    let kid = item.kid.clone();
+                                    row.when(!kid.is_empty() && !self.mutating, |row| {
+                                        row.child(
+                                            compact_icon_btn(
+                                                ("del-hist", i),
+                                                IconName::Trash,
+                                                "删除记录",
+                                                p,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let kid = kid.clone();
+                                                    this.mutate(
+                                                        move |s| async move {
+                                                            s.bili.delete_history(&kid).await
+                                                        },
+                                                        "已删除历史记录",
+                                                        Self::reset_history,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
                                         )
-                                        .on_click(cx.listener(
-                                            move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let kid = kid.clone();
-                                                this.mutate(
-                                                    move |s| async move {
-                                                        s.bili.delete_history(&kid).await
-                                                    },
-                                                    "已删除历史记录",
-                                                    Self::reset_history,
-                                                    cx,
-                                                );
-                                            },
-                                        )),
-                                    )
-                                })
-                            }))
-                    })
-                    .when(result.next_offset.is_some(), |c| {
-                        c.child(
-                            div().w_full().pt_4().flex().justify_center().child(
-                                icon_pill_button("more", IconName::Plus, "加载更多", p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.append_history(cx)
-                                    })),
-                            ),
-                        )
-                    })
-            },
-        ))
+                                    })
+                                }))
+                        })
+                        .when(result.next_offset.is_some(), |c| {
+                            c.child(div().w_full().pt_4().flex().justify_center().child(
+                                icon_pill_button("more", IconName::Plus, "加载更多", p).on_click(
+                                    cx.listener(|this, _, _, cx| this.append_history(cx)),
+                                ),
+                            ))
+                        })
+                },
+            ),
+        )
     }
 }
 

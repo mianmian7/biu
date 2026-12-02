@@ -308,9 +308,7 @@ async fn search_candidates(
         .take(3)
         .map(|query| client.search_qq(query, 10))
         .collect();
-    let netease = stream::iter(netease_futs)
-        .buffered(3)
-        .collect::<Vec<_>>();
+    let netease = stream::iter(netease_futs).buffered(3).collect::<Vec<_>>();
     let qq = stream::iter(qq_futs).buffered(3).collect::<Vec<_>>();
     let (ne_results, qq_results, lrclib) =
         tokio::join!(netease, qq, client.search_lrclib(&queries[0]));

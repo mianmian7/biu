@@ -8,7 +8,7 @@ mod playlist_drawer;
 use crate::pages::{
     button, column, new_input, normalize_query, run_on, state_button, thumbnail, toolbar,
 };
-use crate::player_bar::{icon_button, TooltipExt};
+use crate::player_bar::{TooltipExt, icon_button};
 use crate::state::{ActiveModal, AppState, Services};
 use crate::theme::BiuPalette;
 use crate::widgets::empty_state;
@@ -295,11 +295,7 @@ impl Render for ModalsHost {
                             .p_5()
                             .gap_3()
                             .when(drawer, |panel| {
-                                panel
-                                    .w(px(380.0))
-                                    .h_full()
-                                    .rounded_l(px(16.0))
-                                    .border_r_0()
+                                panel.w(px(380.0)).h_full().rounded_l(px(16.0)).border_r_0()
                             })
                             .when(!drawer, |panel| {
                                 panel
@@ -314,18 +310,15 @@ impl Render for ModalsHost {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div()
-                                            .text_lg()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(title),
+                                        div().text_lg().font_weight(FontWeight::BOLD).child(title),
                                     )
                                     .when(!self.submitting, |bar| {
                                         bar.child(
                                             icon_button("close", IconName::X, 16.0, p, false)
                                                 .tip("关闭")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.close(cx)
-                                                })),
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| this.close(cx)),
+                                                ),
                                         )
                                     }),
                             )

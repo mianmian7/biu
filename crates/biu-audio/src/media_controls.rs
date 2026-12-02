@@ -366,7 +366,12 @@ mod tests {
             dbus_name: format!("biu_test_{}", std::process::id()),
             ..Default::default()
         });
-        bridge.set_metadata("Title", "Artist", Some("https://example.com/c.jpg"), Some(200.0));
+        bridge.set_metadata(
+            "Title",
+            "Artist",
+            Some("https://example.com/c.jpg"),
+            Some(200.0),
+        );
         bridge.set_playback(true, 12.5);
         bridge.set_playback(false, f64::NAN);
         bridge.set_stopped();

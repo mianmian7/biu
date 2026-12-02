@@ -452,8 +452,8 @@ impl Render for FullScreenPlayer {
         let lyrics_open = s.windows.desktop_lyrics.is_some();
         let lyrics_offset = s.lyrics_offset_secs;
         let has_lyrics = !s.lyrics.lines.is_empty();
-        let lyrics_source_tag = has_lyrics
-            .then(|| lyrics_source_display(s.lyrics.source.as_deref()));
+        let lyrics_source_tag =
+            has_lyrics.then(|| lyrics_source_display(s.lyrics.source.as_deref()));
         let pages_count = s.current_video_pages.len();
         let liked = s.current_track_liked;
         let logged_in = s.user.is_some();
@@ -669,7 +669,11 @@ impl Render for FullScreenPlayer {
                         .justify_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if self.show_romaji { p.accent } else { p.text_dim })
+                        .text_color(if self.show_romaji {
+                            p.accent
+                        } else {
+                            p.text_dim
+                        })
                         .cursor_pointer()
                         .tip("显示 / 隐藏罗马音")
                         .child("音")
@@ -808,14 +812,16 @@ impl Render for FullScreenPlayer {
                                                 liked,
                                             )
                                             .tip(if liked { "取消点赞" } else { "点赞" })
-                                            .on_click({
-                                                let st = st.clone();
-                                                move |_, _, cx| {
-                                                    st.update(cx, |s, cx| {
-                                                        s.toggle_like_current_track(cx)
-                                                    })
-                                                }
-                                            }),
+                                            .on_click(
+                                                {
+                                                    let st = st.clone();
+                                                    move |_, _, cx| {
+                                                        st.update(cx, |s, cx| {
+                                                            s.toggle_like_current_track(cx)
+                                                        })
+                                                    }
+                                                },
+                                            ),
                                         )
                                     })
                                     .child(

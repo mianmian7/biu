@@ -301,10 +301,7 @@ impl UpdaterClient {
         F: FnMut(u64, Option<u64>) + Send,
     {
         let parsed = Url::parse(&info.asset.url).context("更新包地址无效")?;
-        ensure!(
-            is_allowed_update_url(&parsed),
-            "更新包下载地址不受信任"
-        );
+        ensure!(is_allowed_update_url(&parsed), "更新包下载地址不受信任");
 
         tokio::fs::create_dir_all(staging_dir).await?;
         let filename = parsed
@@ -462,8 +459,8 @@ fn install_macos(archive_path: &Path, exe: &Path) -> Result<()> {
         .context("调用 tar 解压更新包失败")?;
     ensure!(status.success(), "解压 macOS 更新包失败");
 
-    let staged_app = find_first_app_bundle(&stage_root)
-        .ok_or_else(|| anyhow!("更新包内未找到 Biu.app"))?;
+    let staged_app =
+        find_first_app_bundle(&stage_root).ok_or_else(|| anyhow!("更新包内未找到 Biu.app"))?;
     let staged_macos_dir = staged_app.join("Contents").join("MacOS");
     ensure!(staged_macos_dir.is_dir(), "更新包中的 App 结构不完整");
 
@@ -725,8 +722,10 @@ mod tests {
                 .unwrap()
         ));
         assert!(is_allowed_update_url(
-            &Url::parse("https://objects.githubusercontent.com/github-production-release-asset/foo")
-                .unwrap()
+            &Url::parse(
+                "https://objects.githubusercontent.com/github-production-release-asset/foo"
+            )
+            .unwrap()
         ));
         assert!(!is_allowed_update_url(
             &Url::parse("http://github.com/mianmian7/biu/releases/latest/download/latest.json")

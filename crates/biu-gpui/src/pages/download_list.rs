@@ -178,12 +178,14 @@ impl PagesHost {
                                         );
                                     })),
                             )
-                            .child(button("dl-cancel-clear", "取消", p).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.data.downloads.confirm_clear = false;
-                                    cx.notify();
-                                },
-                            )))
+                            .child(
+                                button("dl-cancel-clear", "取消", p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.data.downloads.confirm_clear = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                         } else {
                             bar.child(
                                 icon_pill_button("dl-clear", IconName::Trash, "清空已结束", p)
@@ -446,7 +448,13 @@ impl PagesHost {
                 )
             })
             .when_some(task.error.clone(), |col, err| {
-                col.child(div().text_size(px(11.0)).text_color(p.danger).truncate().child(err))
+                col.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(p.danger)
+                        .truncate()
+                        .child(err),
+                )
             });
 
         let bili_url = task

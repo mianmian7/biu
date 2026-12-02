@@ -822,7 +822,10 @@ mod tests {
             let ia = a.next_track(true).map(|t| t.id.clone());
             let ib = b.next_track(true).map(|t| t.id.clone());
             assert_eq!(ia, ib, "same seed => same order");
-            assert!(seen.insert(a.current_index().unwrap()), "no repeats in a cycle");
+            assert!(
+                seen.insert(a.current_index().unwrap()),
+                "no repeats in a cycle"
+            );
         }
         assert_eq!(seen.len(), 10);
         // Next cycle starts without repeating the last track back-to-back.

@@ -992,7 +992,10 @@ mod tests {
         let orphan = dir.path().join("orphan.part");
         std::fs::write(&orphan, b"stale")?;
         let cache = Arc::new(MediaCache::with_limit(dir.path(), 100)?);
-        assert!(!orphan.exists(), "startup should remove leftover .part files");
+        assert!(
+            !orphan.exists(),
+            "startup should remove leftover .part files"
+        );
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = Url::parse(&format!("http://{}/huge.m4s", listener.local_addr()?))?;

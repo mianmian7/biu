@@ -35,7 +35,10 @@ impl PagesHost {
             |h| &mut h.data.later.results,
             move |s| async move {
                 s.bili
-                    .get_later_list_filtered(page, (!keyword.is_empty()).then_some(keyword.as_str()))
+                    .get_later_list_filtered(
+                        page,
+                        (!keyword.is_empty()).then_some(keyword.as_str()),
+                    )
                     .await
             },
             |this, page_data, cx| this.prefetch_tracks(&page_data.items, cx),
@@ -69,12 +72,14 @@ impl PagesHost {
                             );
                         })),
                 )
-                .child(button("cancel-clear-viewed", "取消", p).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.data.later.confirm_clear_viewed = false;
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    button("cancel-clear-viewed", "取消", p).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.data.later.confirm_clear_viewed = false;
+                            cx.notify();
+                        },
+                    )),
+                )
         } else {
             toolbar().child(
                 icon_pill_button("clear-viewed", IconName::Trash, "清除已看完", p).on_click(
@@ -147,19 +152,20 @@ impl PagesHost {
                             .gap(px(2.0))
                             .child(track_list_header(p))
                             .children(result.items.iter().enumerate().map(|(i, track)| {
-                                track_row(&self.state, i, track, p, cx).when(!self.mutating, |row| {
-                                    row.when_some(
-                                        playable_id(track).filter(|(_, kind)| *kind == 2),
-                                        |row, (aid, _)| {
-                                            row.child(
-                                                compact_icon_btn(
-                                                    ("rm-later", i),
-                                                    IconName::Trash,
-                                                    "移出稍后再看",
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |this, _, _, cx| {
+                                track_row(&self.state, i, track, p, cx).when(
+                                    !self.mutating,
+                                    |row| {
+                                        row.when_some(
+                                            playable_id(track).filter(|(_, kind)| *kind == 2),
+                                            |row, (aid, _)| {
+                                                row.child(
+                                                    compact_icon_btn(
+                                                        ("rm-later", i),
+                                                        IconName::Trash,
+                                                        "移出稍后再看",
+                                                        p,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.mutate(
                                                             move |s| async move {
@@ -169,12 +175,12 @@ impl PagesHost {
                                                             Self::refresh_later,
                                                             cx,
                                                         );
-                                                    },
-                                                )),
-                                            )
-                                        },
-                                    )
-                                })
+                                                    })),
+                                                )
+                                            },
+                                        )
+                                    },
+                                )
                             }))
                     })
                     .child(pager(

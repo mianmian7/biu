@@ -612,14 +612,15 @@ mod tests {
             clean_track_title("恋av12心 (av170001) [BV1GJ411x7h7]"),
             "恋av12心"
         );
-        assert_eq!(clean_track_title("日本語BV1GJ411x7h7"), "日本語BV1GJ411x7h7");
+        assert_eq!(
+            clean_track_title("日本語BV1GJ411x7h7"),
+            "日本語BV1GJ411x7h7"
+        );
         assert_eq!(clean_track_title("晴天 av170001."), "晴天");
         assert_eq!(without_trailing_note("Stay feat. Justin Bieber"), "Stay");
         assert_eq!(without_trailing_note("怪物 ft. YOASOBI"), "怪物");
         assert_eq!(without_trailing_note("Feature Film"), "Feature Film");
         assert_eq!(without_trailing_note("Left Behind"), "Left Behind");
-        assert!(
-            build_search_queries("Stay feat. Justin Bieber").contains(&"Stay".into())
-        );
+        assert!(build_search_queries("Stay feat. Justin Bieber").contains(&"Stay".into()));
     }
 }

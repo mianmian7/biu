@@ -111,9 +111,7 @@ impl PagesHost {
             self.data.recommend.prior.clear();
             1
         };
-        if append
-            && let Some(Ok(existing)) = self.data.recommend.tracks.result.take()
-        {
+        if append && let Some(Ok(existing)) = self.data.recommend.tracks.result.take() {
             self.data.recommend.prior = existing;
         }
         self.data.recommend.page = next_page;
@@ -249,115 +247,125 @@ impl PagesHost {
         let retry = button("retry", "重试", p)
             .on_click(cx.listener(move |this, _, _, cx| this.load_recommend_tab(tab, false, cx)));
 
-        let new_music_section = if tab == RecommendTab::Pop {
-            rec.new_music
-                .result
-                .as_ref()
-                .and_then(|r| r.as_ref().ok())
-                .filter(|items| !items.is_empty())
-                .map(|items| {
-                    let cols = grid_columns_for_width(content_width).max(4);
-                    let page_size = cols;
-                    let total_pages = items.len().div_ceil(page_size).max(1);
-                    let current_page = rec.new_music_page.min(total_pages - 1);
-                    let start = current_page * page_size;
-                    let slice = &items[start..(start + page_size).min(items.len())];
+        let new_music_section =
+            if tab == RecommendTab::Pop {
+                rec.new_music
+                    .result
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .filter(|items| !items.is_empty())
+                    .map(|items| {
+                        let cols = grid_columns_for_width(content_width).max(4);
+                        let page_size = cols;
+                        let total_pages = items.len().div_ceil(page_size).max(1);
+                        let current_page = rec.new_music_page.min(total_pages - 1);
+                        let start = current_page * page_size;
+                        let slice = &items[start..(start + page_size).min(items.len())];
 
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(section_header("新歌速递", p).mb_0())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            compact_icon_btn(
-                                                "nm-prev",
-                                                IconName::ChevronLeft,
-                                                "上一组",
-                                                p,
-                                            )
-                                            .when(current_page == 0, |d| d.opacity(0.35))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.data.recommend.new_music_page > 0 {
-                                                    this.data.recommend.new_music_page -= 1;
-                                                    if let Some(Ok(all)) =
-                                                        this.data.recommend.new_music.result.as_ref()
-                                                    {
-                                                        let s = this.data.recommend.new_music_page
-                                                            * page_size;
-                                                        let covers = all[s..(s + page_size)
-                                                            .min(all.len())]
-                                                            .iter()
-                                                            .map(|t| {
-                                                                (t.cover.clone(), ThumbSize::Card)
-                                                            })
-                                                            .collect();
-                                                        this.prefetch_covers(covers, cx);
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(section_header("新歌速递", p).mb_0())
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                compact_icon_btn(
+                                                    "nm-prev",
+                                                    IconName::ChevronLeft,
+                                                    "上一组",
+                                                    p,
+                                                )
+                                                .when(current_page == 0, |d| d.opacity(0.35))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.data.recommend.new_music_page > 0 {
+                                                        this.data.recommend.new_music_page -= 1;
+                                                        if let Some(Ok(all)) = this
+                                                            .data
+                                                            .recommend
+                                                            .new_music
+                                                            .result
+                                                            .as_ref()
+                                                        {
+                                                            let s =
+                                                                this.data.recommend.new_music_page
+                                                                    * page_size;
+                                                            let covers = all
+                                                                [s..(s + page_size).min(all.len())]
+                                                                .iter()
+                                                                .map(|t| {
+                                                                    (
+                                                                        t.cover.clone(),
+                                                                        ThumbSize::Card,
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                            this.prefetch_covers(covers, cx);
+                                                        }
+                                                        cx.notify();
                                                     }
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child(format!(
-                                                    "{} / {}",
-                                                    current_page + 1,
-                                                    total_pages
-                                                )),
-                                        )
-                                        .child(
-                                            compact_icon_btn(
-                                                "nm-next",
-                                                IconName::ChevronRight,
-                                                "下一组",
-                                                p,
+                                                })),
                                             )
-                                            .when(current_page + 1 >= total_pages, |d| {
-                                                d.opacity(0.35)
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if this.data.recommend.new_music_page + 1
-                                                    < total_pages
-                                                {
-                                                    this.data.recommend.new_music_page += 1;
-                                                    if let Some(Ok(all)) =
-                                                        this.data.recommend.new_music.result.as_ref()
+                                            .child(div().text_xs().text_color(p.text_muted).child(
+                                                format!("{} / {}", current_page + 1, total_pages),
+                                            ))
+                                            .child(
+                                                compact_icon_btn(
+                                                    "nm-next",
+                                                    IconName::ChevronRight,
+                                                    "下一组",
+                                                    p,
+                                                )
+                                                .when(current_page + 1 >= total_pages, |d| {
+                                                    d.opacity(0.35)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.data.recommend.new_music_page + 1
+                                                        < total_pages
                                                     {
-                                                        let s = this.data.recommend.new_music_page
-                                                            * page_size;
-                                                        let covers = all[s..(s + page_size)
-                                                            .min(all.len())]
-                                                            .iter()
-                                                            .map(|t| {
-                                                                (t.cover.clone(), ThumbSize::Card)
-                                                            })
-                                                            .collect();
-                                                        this.prefetch_covers(covers, cx);
+                                                        this.data.recommend.new_music_page += 1;
+                                                        if let Some(Ok(all)) = this
+                                                            .data
+                                                            .recommend
+                                                            .new_music
+                                                            .result
+                                                            .as_ref()
+                                                        {
+                                                            let s =
+                                                                this.data.recommend.new_music_page
+                                                                    * page_size;
+                                                            let covers = all
+                                                                [s..(s + page_size).min(all.len())]
+                                                                .iter()
+                                                                .map(|t| {
+                                                                    (
+                                                                        t.cover.clone(),
+                                                                        ThumbSize::Card,
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                            this.prefetch_covers(covers, cx);
+                                                        }
+                                                        cx.notify();
                                                     }
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        ),
-                                ),
-                        )
-                        .child(track_grid(&self.state, slice, content_width, p, cx))
-                })
-        } else {
-            None
-        };
+                                                })),
+                                            ),
+                                    ),
+                            )
+                            .child(track_grid(&self.state, slice, content_width, p, cx))
+                    })
+            } else {
+                None
+            };
 
         let section_title = match tab {
             RecommendTab::Music => "热歌精选",
@@ -381,22 +389,19 @@ impl PagesHost {
                             .child(track_collection(&self.state, tracks, content_width, p, cx))
                             .when(rec.has_more && !tracks.is_empty(), |c| {
                                 c.child(
-                                    div()
-                                        .w_full()
-                                        .pt_2()
-                                        .flex()
-                                        .justify_center()
-                                        .child(
-                                            icon_pill_button(
-                                                "rec-load-more",
-                                                IconName::Plus,
-                                                "加载更多推荐",
-                                                p,
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                    div().w_full().pt_2().flex().justify_center().child(
+                                        icon_pill_button(
+                                            "rec-load-more",
+                                            IconName::Plus,
+                                            "加载更多推荐",
+                                            p,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
                                                 this.load_recommend_tab(tab, true, cx);
-                                            })),
+                                            }),
                                         ),
+                                    ),
                                 )
                             })
                     })),

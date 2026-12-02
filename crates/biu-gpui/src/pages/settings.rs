@@ -414,9 +414,8 @@ impl PagesHost {
                 |s, value| s.report_play_history = value,
             ))
             .child(match &cache.result {
-                None => setting_row("音频缓存", "本地磁盘流媒体缓存占用", p).child(
-                    div().text_xs().text_color(p.text_dim).child("正在读取…"),
-                ),
+                None => setting_row("音频缓存", "本地磁盘流媒体缓存占用", p)
+                    .child(div().text_xs().text_color(p.text_dim).child("正在读取…")),
                 Some(Err(error)) => setting_row("音频缓存", error.clone(), p).child(
                     button("retry-cache", "重试", p)
                         .on_click(cx.listener(|this, _, _, cx| this.load_cache(false, cx))),
@@ -733,7 +732,11 @@ impl PagesHost {
                         column()
                             .flex_1()
                             .gap(px(2.0))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(user.name.clone()))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(user.name.clone()),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -805,9 +808,7 @@ impl PagesHost {
                             (*downloaded as f64 / t as f64 * 100.0).clamp(0.0, 100.0)
                         )
                     })
-                    .unwrap_or_else(|| {
-                        format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0))
-                    });
+                    .unwrap_or_else(|| format!("{:.1} MB", *downloaded as f64 / (1024.0 * 1024.0)));
                 format!("正在下载 Biu v{} ({pct})…", info.version)
             }
             UpdateState::Installing(info) => {
@@ -848,7 +849,10 @@ impl PagesHost {
                 "更新通道",
                 "正式版跟随 Release 标签；抢鲜版跟随 master 每次提交自动构建",
                 s.update_channel.as_str(),
-                &[("stable", "正式版 (Stable)"), ("nightly", "抢鲜版 (Nightly)")],
+                &[
+                    ("stable", "正式版 (Stable)"),
+                    ("nightly", "抢鲜版 (Nightly)"),
+                ],
                 p,
                 |s, value| s.update_channel = value.into(),
             ))
@@ -887,11 +891,7 @@ fn group(title: &'static str, p: BiuPalette) -> Div {
         .child(section_header(title, p).mb_1())
 }
 
-fn setting_row(
-    label: &'static str,
-    desc: impl Into<SharedString>,
-    p: BiuPalette,
-) -> Stateful<Div> {
+fn setting_row(label: &'static str, desc: impl Into<SharedString>, p: BiuPalette) -> Stateful<Div> {
     let desc: SharedString = desc.into();
     let has_desc = !desc.is_empty();
     div()
@@ -980,36 +980,34 @@ fn swatches_from(
     p: BiuPalette,
     set: fn(&mut AppSettings, &'static str),
 ) -> Stateful<Div> {
-    setting_row(label, desc, p).child(
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .children(palette_colors.iter().enumerate().filter_map(|(idx, &hex)| {
-                let color = parse_hex_hsla(hex)?;
-                let active = selected.eq_ignore_ascii_case(hex);
-                let st = entity.clone();
-                Some(
-                    div()
-                        .id((label, idx))
-                        .size(px(26.0))
-                        .rounded_full()
-                        .bg(color)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(active, |d| {
-                            d.border_2()
-                                .border_color(p.text)
-                                .child(icon(IconName::Check, 13.0, rgb(0x0b0c0e).into()))
-                        })
-                        .on_click(move |_, _, cx| {
-                            st.update(cx, |s, cx| s.update_settings(|s| set(s, hex), cx))
-                        }),
-                )
-            })),
-    )
+    setting_row(label, desc, p).child(div().flex().items_center().gap_2().children(
+        palette_colors.iter().enumerate().filter_map(|(idx, &hex)| {
+            let color = parse_hex_hsla(hex)?;
+            let active = selected.eq_ignore_ascii_case(hex);
+            let st = entity.clone();
+            Some(
+                div()
+                    .id((label, idx))
+                    .size(px(26.0))
+                    .rounded_full()
+                    .bg(color)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(active, |d| {
+                        d.border_2().border_color(p.text).child(icon(
+                            IconName::Check,
+                            13.0,
+                            rgb(0x0b0c0e).into(),
+                        ))
+                    })
+                    .on_click(move |_, _, cx| {
+                        st.update(cx, |s, cx| s.update_settings(|s| set(s, hex), cx))
+                    }),
+            )
+        }),
+    ))
 }
 
 fn toggle(
@@ -1021,13 +1019,11 @@ fn toggle(
     set: fn(&mut AppSettings, bool),
 ) -> Stateful<Div> {
     let entity = entity.clone();
-    setting_row(label, desc, p).child(
-        Switch::new(label)
-            .checked(checked)
-            .on_click(move |value, _, cx| {
-                entity.update(cx, |s, cx| s.update_settings(|s| set(s, *value), cx));
-            }),
-    )
+    setting_row(label, desc, p).child(Switch::new(label).checked(checked).on_click(
+        move |value, _, cx| {
+            entity.update(cx, |s, cx| s.update_settings(|s| set(s, *value), cx));
+        },
+    ))
 }
 
 fn font_size(

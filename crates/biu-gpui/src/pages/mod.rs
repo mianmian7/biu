@@ -87,16 +87,11 @@ impl PagesHost {
         }
     }
 
-    pub(super) fn prefetch_covers(
-        &self,
-        items: Vec<(String, ThumbSize)>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn prefetch_covers(&self, items: Vec<(String, ThumbSize)>, cx: &mut Context<Self>) {
         if items.is_empty() {
             return;
         }
-        self.state
-            .update(cx, |s, cx| s.prefetch_covers(items, cx));
+        self.state.update(cx, |s, cx| s.prefetch_covers(items, cx));
     }
 
     pub(super) fn prefetch_tracks(&self, tracks: &[TrackItem], cx: &mut Context<Self>) {
@@ -339,14 +334,17 @@ impl PagesHost {
     }
 
     fn login_hint(&self, p: BiuPalette) -> Div {
-        empty_state("请先登录 B 站账号", "登录后即可同步收藏夹、关注与历史记录", p).child(
-            div().mt_2().child(
-                primary_button("login", IconName::User, "扫码登录", p).on_click({
-                    let state = self.state.clone();
-                    move |_, _, cx| state.update(cx, |s, cx| s.open_modal(ActiveModal::Login, cx))
-                }),
-            ),
+        empty_state(
+            "请先登录 B 站账号",
+            "登录后即可同步收藏夹、关注与历史记录",
+            p,
         )
+        .child(div().mt_2().child(
+            primary_button("login", IconName::User, "扫码登录", p).on_click({
+                let state = self.state.clone();
+                move |_, _, cx| state.update(cx, |s, cx| s.open_modal(ActiveModal::Login, cx))
+            }),
+        ))
     }
 }
 
@@ -384,15 +382,20 @@ impl Render for PagesHost {
             Route::Settings => self.settings_view(p, cx),
         };
 
-        div().relative().size_full().min_h_0().text_color(p.text).child(
-            div()
-                .id(("content-page", self.epoch as usize))
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll_handle)
-                .child(content)
-                .vertical_scrollbar(&self.scroll_handle),
-        )
+        div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .text_color(p.text)
+            .child(
+                div()
+                    .id(("content-page", self.epoch as usize))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(content)
+                    .vertical_scrollbar(&self.scroll_handle),
+            )
     }
 }
 
@@ -515,12 +518,7 @@ fn page(title: impl Into<SharedString>) -> Div {
         .pt_2()
         .pb_8()
         .when(has_title, |d| {
-            d.child(
-                div()
-                    .text_2xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child(title),
-            )
+            d.child(div().text_2xl().font_weight(FontWeight::BOLD).child(title))
         })
 }
 
@@ -855,15 +853,7 @@ pub(super) fn track_grid(
         for (col_idx, track) in chunk.iter().enumerate() {
             let idx = row_idx * cols + col_idx;
             let active = current_id == Some(track.id.as_str());
-            row = row.child(track_card(
-                state,
-                idx,
-                track,
-                card_cover_h,
-                active,
-                p,
-                cx,
-            ));
+            row = row.child(track_card(state, idx, track, card_cover_h, active, p, cx));
         }
         // Pad last row so cards keep exact column width.
         for _ in chunk.len()..cols {
@@ -934,7 +924,11 @@ fn track_card(
         .flex_col()
         .rounded(px(12.0))
         .overflow_hidden()
-        .bg(if active { p.surface_elevated } else { p.surface })
+        .bg(if active {
+            p.surface_elevated
+        } else {
+            p.surface
+        })
         .cursor_pointer()
         .hover(move |s| s.bg(p.surface_hover))
         .on_click(move |_, _, cx| {
@@ -1354,25 +1348,17 @@ fn user_row(
                         .truncate()
                         .child(user.name.clone()),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(p.text_muted)
-                        .child(if user.sign.is_empty() {
-                            "这个人很懒，什么都没有写".into()
-                        } else {
-                            user.sign.clone()
-                        }),
-                ),
+                .child(div().truncate().text_xs().text_color(p.text_muted).child(
+                    if user.sign.is_empty() {
+                        "这个人很懒，什么都没有写".into()
+                    } else {
+                        user.sign.clone()
+                    },
+                )),
         )
-        .child(state_button(
-            state,
-            "profile",
-            "主页",
-            p,
-            move |s, cx| s.navigate(route.clone(), cx),
-        ))
+        .child(state_button(state, "profile", "主页", p, move |s, cx| {
+            s.navigate(route.clone(), cx)
+        }))
 }
 
 #[cfg(test)]

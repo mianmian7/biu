@@ -162,11 +162,11 @@ pub fn play_button(
         .cursor_pointer()
         .hover(|s| s.opacity(0.90))
         .active(|s| s.opacity(0.78))
-        .child(
-            div()
-                .when(!playing, |d| d.pl(px(1.5)))
-                .child(icon(glyph, diameter * 0.44, palette.play_btn_fg)),
-        )
+        .child(div().when(!playing, |d| d.pl(px(1.5))).child(icon(
+            glyph,
+            diameter * 0.44,
+            palette.play_btn_fg,
+        )))
 }
 
 /// Accent circular play button used on card hover overlays & action bars.
@@ -581,9 +581,7 @@ pub fn render_player_bar(
         .text_color(palette.text)
         .truncate()
         .child(title);
-    if is_bili_track
-        && let Some(t) = track.clone()
-    {
+    if is_bili_track && let Some(t) = track.clone() {
         title_el = title_el
             .cursor_pointer()
             .hover(move |s| s.text_color(palette.accent))

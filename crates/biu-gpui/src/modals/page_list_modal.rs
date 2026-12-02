@@ -92,12 +92,11 @@ impl ModalsHost {
         column()
             .gap_3()
             .child(top)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_dim)
-                    .child(format!("共 {} 个分集（显示 {} 个）", pages.len(), filtered.len())),
-            )
+            .child(div().text_xs().text_color(p.text_dim).child(format!(
+                "共 {} 个分集（显示 {} 个）",
+                pages.len(),
+                filtered.len()
+            )))
             .when(filtered.is_empty(), |col| {
                 col.child(empty_state("没有匹配的分集", "", p))
             })

@@ -47,7 +47,10 @@ impl TrackQueryInfo {
         };
         let duration_secs = duration_hint
             .filter(|d| d.is_finite() && *d > 0.0)
-            .or_else(|| (track.duration_secs.is_finite() && track.duration_secs > 0.0).then_some(track.duration_secs));
+            .or_else(|| {
+                (track.duration_secs.is_finite() && track.duration_secs > 0.0)
+                    .then_some(track.duration_secs)
+            });
         Self {
             title: track.title.clone(),
             part_title,
@@ -101,10 +104,7 @@ fn strip_leading_track_index(raw: &str) -> String {
     }
     let lower = rest.to_ascii_lowercase();
     if let Some(after_p) = lower.strip_prefix('p') {
-        let digits = after_p
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let digits = after_p.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0 {
             let after_num = &rest[1 + digits..];
             let trimmed = after_num.trim_start_matches([' ', '.', '、', '-', '_', '—', ':', '：']);
@@ -120,10 +120,9 @@ fn strip_leading_track_index(raw: &str) -> String {
         let is_time_colon = after_ws
             .strip_prefix([':', '：'])
             .is_some_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_digit));
-        let has_punct_sep = !is_time_colon
-            && after_ws.starts_with(['.', '、', '-', '_', '—', ')', ':', '：']);
-        let zero_padded_space =
-            rest.starts_with('0') && digits >= 2 && after_num.starts_with(' ');
+        let has_punct_sep =
+            !is_time_colon && after_ws.starts_with(['.', '、', '-', '_', '—', ')', ':', '：']);
+        let zero_padded_space = rest.starts_with('0') && digits >= 2 && after_num.starts_with(' ');
         if has_punct_sep || zero_padded_space {
             let trimmed =
                 after_num.trim_start_matches([' ', '.', '、', '-', '_', '—', ')', ':', '：']);
@@ -142,8 +141,26 @@ fn is_meaningful_part_title(part: &str) -> bool {
     }
     let lower = trimmed.to_ascii_lowercase();
     let generic = [
-        "完整版", "原版", "mv", "pv", "live", "音频", "视频", "纯享", "纯享版", "正片", "花絮",
-        "1080p", "4k", "hi-res", "hires", "flac", "mp3", "audio", "video", "full",
+        "完整版",
+        "原版",
+        "mv",
+        "pv",
+        "live",
+        "音频",
+        "视频",
+        "纯享",
+        "纯享版",
+        "正片",
+        "花絮",
+        "1080p",
+        "4k",
+        "hi-res",
+        "hires",
+        "flac",
+        "mp3",
+        "audio",
+        "video",
+        "full",
     ];
     if generic.contains(&lower.as_str()) {
         return false;
@@ -170,7 +187,10 @@ pub fn smart_search_queries(info: &TrackQueryInfo) -> Vec<String> {
         if key.is_empty() || q.encode_utf16().count() > 36 {
             return;
         }
-        if !queries.iter().any(|existing: &String| normalize(existing) == key) {
+        if !queries
+            .iter()
+            .any(|existing: &String| normalize(existing) == key)
+        {
             queries.push(q);
         }
     };
@@ -183,7 +203,8 @@ pub fn smart_search_queries(info: &TrackQueryInfo) -> Vec<String> {
     // If multi-P part_title was used, also try combining it with an artist/album token from the main video title.
     if info.part_title.is_some() && primary_title != info.title {
         let parent_candidates = build_search_queries(&info.title);
-        if let (Some(song), Some(parent_hint)) = (base_candidates.first(), parent_candidates.first())
+        if let (Some(song), Some(parent_hint)) =
+            (base_candidates.first(), parent_candidates.first())
             && normalize(song) != normalize(parent_hint)
             && parent_hint.chars().count() <= 12
         {
@@ -218,9 +239,29 @@ pub fn smart_search_queries(info: &TrackQueryInfo) -> Vec<String> {
 fn looks_like_reuploader(artist: &str) -> bool {
     let lower = artist.to_ascii_lowercase();
     [
-        "搬运", "音乐馆", "音乐台", "音乐社", "电台", "合集", "歌单", "无损", "hi-res",
-        "hires", "剪辑", "字幕组", "烤肉", "分享", "安利", "小站", "放映", "频道", "官方号",
-        "每日", "精选", "音乐君", "推歌",
+        "搬运",
+        "音乐馆",
+        "音乐台",
+        "音乐社",
+        "电台",
+        "合集",
+        "歌单",
+        "无损",
+        "hi-res",
+        "hires",
+        "剪辑",
+        "字幕组",
+        "烤肉",
+        "分享",
+        "安利",
+        "小站",
+        "放映",
+        "频道",
+        "官方号",
+        "每日",
+        "精选",
+        "音乐君",
+        "推歌",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
@@ -251,24 +292,21 @@ pub fn score_candidate(candidate: &LyricsCandidate, info: &TrackQueryInfo) -> i3
         55
     } else if strong_match(cand_base, &effective) {
         46
-    } else if candidate
-        .aliases
-        .iter()
-        .any(|a| {
-            let ab = without_trailing_note(a);
-            !ab.is_empty() && (normalize(ab) == eff_norm || strong_match(ab, &effective))
-        })
-    {
+    } else if candidate.aliases.iter().any(|a| {
+        let ab = without_trailing_note(a);
+        !ab.is_empty() && (normalize(ab) == eff_norm || strong_match(ab, &effective))
+    }) {
         44
-    } else if !eff_norm.is_empty() && (cand_norm.contains(&eff_norm) || eff_norm.contains(&cand_norm))
+    } else if !eff_norm.is_empty()
+        && (cand_norm.contains(&eff_norm) || eff_norm.contains(&cand_norm))
     {
         let ratio = (cand_norm.chars().count().min(eff_norm.chars().count()) as f64)
-            / (cand_norm.chars().count().max(eff_norm.chars().count()).max(1) as f64);
-        if ratio >= 0.5 {
-            34
-        } else {
-            18
-        }
+            / (cand_norm
+                .chars()
+                .count()
+                .max(eff_norm.chars().count())
+                .max(1) as f64);
+        if ratio >= 0.5 { 34 } else { 18 }
     } else {
         let overlap = char_bigram_overlap(&eff_norm, &cand_norm);
         if overlap >= 0.55 {
@@ -466,10 +504,36 @@ fn is_metadata_line(lower: &str) -> bool {
         let p = prefix.trim();
         return matches!(
             p,
-            "作词" | "作詞" | "作曲" | "编曲" | "編曲" | "制作人" | "製作人" | "监制" | "混音"
-                | "母带" | "和声" | "吉他" | "贝斯" | "鼓" | "键盘" | "弦乐" | "词" | "曲"
-                | "演唱" | "原唱" | "翻唱" | "策划" | "录音" | "发行" | "op" | "sp"
-                | "lyrics" | "composer" | "arranger" | "producer"
+            "作词"
+                | "作詞"
+                | "作曲"
+                | "编曲"
+                | "編曲"
+                | "制作人"
+                | "製作人"
+                | "监制"
+                | "混音"
+                | "母带"
+                | "和声"
+                | "吉他"
+                | "贝斯"
+                | "鼓"
+                | "键盘"
+                | "弦乐"
+                | "词"
+                | "曲"
+                | "演唱"
+                | "原唱"
+                | "翻唱"
+                | "策划"
+                | "录音"
+                | "发行"
+                | "op"
+                | "sp"
+                | "lyrics"
+                | "composer"
+                | "arranger"
+                | "producer"
         );
     }
     false
@@ -581,8 +645,8 @@ pub async fn auto_match_lyrics(
 
     // Fetch top 4 highest-scoring candidates in parallel and pick the richest valid synced lyrics.
     let top: Vec<(i32, LyricsCandidate)> = scored.into_iter().take(4).collect();
-    let fetched: Vec<(i32, LyricsCandidate, LyricsData)> = stream::iter(top.into_iter().map(
-        |(base_score, cand)| async move {
+    let fetched: Vec<(i32, LyricsCandidate, LyricsData)> =
+        stream::iter(top.into_iter().map(|(base_score, cand)| async move {
             let data = tokio::time::timeout(PROVIDER_FETCH_TIMEOUT, lyrics.fetch(&cand))
                 .await
                 .ok()?
@@ -593,16 +657,14 @@ pub async fn auto_match_lyrics(
             let has_timing = data.lines.iter().any(|l| l.start_secs > 0.0);
             let has_yrc = data.lines.iter().any(|l| !l.words.is_empty());
             let has_trans = data.lines.iter().any(|l| l.translation.is_some());
-            let richness = i32::from(has_timing) * 14
-                + i32::from(has_yrc) * 6
-                + i32::from(has_trans) * 4;
+            let richness =
+                i32::from(has_timing) * 14 + i32::from(has_yrc) * 6 + i32::from(has_trans) * 4;
             Some((base_score + richness, cand, data))
-        },
-    ))
-    .buffer_unordered(4)
-    .filter_map(|x| async move { x })
-    .collect()
-    .await;
+        }))
+        .buffer_unordered(4)
+        .filter_map(|x| async move { x })
+        .collect()
+        .await;
 
     let best_music = fetched.into_iter().max_by_key(|(total, _, _)| *total);
 
@@ -706,8 +768,14 @@ mod tests {
         assert_eq!(queries[0], "七里香");
 
         // Generic part title falls back to main video title.
-        assert_eq!(effective_search_title("《晴天》周杰伦", Some("P1")), "《晴天》周杰伦");
-        assert_eq!(effective_search_title("《晴天》周杰伦", Some("完整版")), "《晴天》周杰伦");
+        assert_eq!(
+            effective_search_title("《晴天》周杰伦", Some("P1")),
+            "《晴天》周杰伦"
+        );
+        assert_eq!(
+            effective_search_title("《晴天》周杰伦", Some("完整版")),
+            "《晴天》周杰伦"
+        );
     }
 
     #[test]
@@ -720,7 +788,12 @@ mod tests {
         };
         let studio = cand(LyricsProvider::QqMusic, "晴天", "周杰伦", Some(269.0));
         let ringtone = cand(LyricsProvider::NetEase, "晴天", "周杰伦", Some(28.0));
-        let inst = cand(LyricsProvider::NetEase, "晴天 (伴奏)", "周杰伦", Some(269.0));
+        let inst = cand(
+            LyricsProvider::NetEase,
+            "晴天 (伴奏)",
+            "周杰伦",
+            Some(269.0),
+        );
         let wrong = cand(LyricsProvider::NetEase, "晴天娃娃", "其他人", Some(210.0));
 
         assert!(score_candidate(&studio, &info) > score_candidate(&ringtone, &info));
@@ -794,7 +867,9 @@ mod tests {
             Some(210.0),
         );
         assert!(score_candidate(&alive_studio, &alive_info) >= 100);
-        assert!(score_candidate(&alive_studio, &alive_info) > score_candidate(&alive_live, &alive_info));
+        assert!(
+            score_candidate(&alive_studio, &alive_info) > score_candidate(&alive_live, &alive_info)
+        );
         assert!(
             score_candidate(&alive_studio, &alive_info)
                 > score_candidate(&alive_off_vocal, &alive_info) + 25
@@ -826,10 +901,21 @@ mod tests {
             artist: "音乐搬运小王".into(),
             duration_secs: Some(198.0),
         };
-        let kana_artist = cand(LyricsProvider::NetEase, "ただ君に晴れ", "ヨルシカ", Some(198.0));
-        let other_artist = cand(LyricsProvider::NetEase, "ただ君に晴れ", "其他人", Some(198.0));
+        let kana_artist = cand(
+            LyricsProvider::NetEase,
+            "ただ君に晴れ",
+            "ヨルシカ",
+            Some(198.0),
+        );
+        let other_artist = cand(
+            LyricsProvider::NetEase,
+            "ただ君に晴れ",
+            "其他人",
+            Some(198.0),
+        );
         assert_eq!(
-            score_candidate(&kana_artist, &romaji_title) - score_candidate(&other_artist, &romaji_title),
+            score_candidate(&kana_artist, &romaji_title)
+                - score_candidate(&other_artist, &romaji_title),
             25
         );
 
@@ -845,9 +931,15 @@ mod tests {
             "Yorushika",
             Some(198.0),
         );
-        let other_lrclib = cand(LyricsProvider::Lrclib, "ただ君に晴れ", "Someone", Some(198.0));
+        let other_lrclib = cand(
+            LyricsProvider::Lrclib,
+            "ただ君に晴れ",
+            "Someone",
+            Some(198.0),
+        );
         assert_eq!(
-            score_candidate(&romaji_artist, &kana_title) - score_candidate(&other_lrclib, &kana_title),
+            score_candidate(&romaji_artist, &kana_title)
+                - score_candidate(&other_lrclib, &kana_title),
             25
         );
 
@@ -912,7 +1004,12 @@ mod tests {
             duration_secs: Some(200.0),
         };
         let wrong_ai_kana = cand(LyricsProvider::NetEase, "あいしてる", "Ai", Some(200.0));
-        let right_band_kana = cand(LyricsProvider::NetEase, "あいしてる", "SomeBand", Some(200.0));
+        let right_band_kana = cand(
+            LyricsProvider::NetEase,
+            "あいしてる",
+            "SomeBand",
+            Some(200.0),
+        );
         assert_eq!(
             score_candidate(&right_band_kana, &aishiteru_info)
                 - score_candidate(&wrong_ai_kana, &aishiteru_info),

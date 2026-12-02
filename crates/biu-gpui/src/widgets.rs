@@ -36,15 +36,12 @@ pub fn cover_box(
     if let Some(img_arc) = image {
         base.child(img(img_arc).w(w).h(h).object_fit(ObjectFit::Cover))
     } else {
-        base.flex()
-            .items_center()
-            .justify_center()
-            .child(
-                svg()
-                    .path(IconName::Music.path())
-                    .size(px(18.0))
-                    .text_color(palette.text_dim.opacity(0.6)),
-            )
+        base.flex().items_center().justify_center().child(
+            svg()
+                .path(IconName::Music.path())
+                .size(px(18.0))
+                .text_color(palette.text_dim.opacity(0.6)),
+        )
     }
 }
 
@@ -124,29 +121,24 @@ pub fn empty_state(
 }
 
 pub fn section_header(title: impl Into<SharedString>, palette: BiuPalette) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .mb_3()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(3.5))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .bg(palette.accent),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text)
-                        .child(title.into()),
-                ),
-        )
+    div().flex().items_center().justify_between().mb_3().child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .w(px(3.5))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .bg(palette.accent),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette.text)
+                    .child(title.into()),
+            ),
+    )
 }
