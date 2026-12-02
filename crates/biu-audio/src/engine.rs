@@ -138,6 +138,12 @@ struct Shared {
     state: AtomicU8,
     generation: AtomicU64,
     position_bits: AtomicU64,
+    /// Target of the newest `seek()` the engine thread has not applied yet. While
+    /// `seek_requested != seek_applied`, `snapshot()` reports this instead of the stale clock so
+    /// a UI refreshing right after a seek does not snap back to the old position.
+    pending_seek_bits: AtomicU64,
+    seek_requested: AtomicU64,
+    seek_applied: AtomicU64,
     duration_bits: AtomicU64,
     volume_bits: AtomicU32,
     muted: AtomicBool,
@@ -187,6 +193,26 @@ impl Shared {
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
+
+    /// Mark every seek requested so far as applied (or superseded).
+    fn settle_seeks_through(&self, seq: u64) {
+        self.seek_applied.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    /// Position to report: a not-yet-applied seek target, else the playback clock.
+    fn reported_position(&self) -> f64 {
+        let requested = self.seek_requested.load(Ordering::Acquire);
+        if requested != self.seek_applied.load(Ordering::Acquire) {
+            let target = load_f64(&self.pending_seek_bits);
+            let duration = load_f64(&self.duration_bits);
+            return if duration > 0.0 {
+                target.min(duration)
+            } else {
+                target
+            };
+        }
+        load_f64(&self.position_bits)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -204,7 +230,8 @@ enum Cmd {
     Resume,
     Toggle,
     Stop,
-    Seek(f64),
+    /// Target seconds plus the request sequence number (see `Shared::seek_requested`).
+    Seek(f64, u64),
     RateChanged,
     StreamError(String),
     Worker(WorkerMsg),
@@ -279,6 +306,9 @@ impl AudioEngine {
             state: AtomicU8::new(PlaybackState::Idle as u8),
             generation: AtomicU64::new(0),
             position_bits: AtomicU64::new(0f64.to_bits()),
+            pending_seek_bits: AtomicU64::new(0f64.to_bits()),
+            seek_requested: AtomicU64::new(0),
+            seek_applied: AtomicU64::new(0),
             duration_bits: AtomicU64::new(0f64.to_bits()),
             volume_bits: AtomicU32::new(1f32.to_bits()),
             muted: AtomicBool::new(false),
@@ -334,6 +364,8 @@ impl AudioEngine {
         let s = self.shared();
         let generation = s.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *lock(&s.error) = None;
+        // A new track supersedes any seek still queued for the previous one.
+        s.settle_seeks_through(s.seek_requested.load(Ordering::Acquire));
         store_f64(&s.position_bits, sanitize(start_secs));
         store_f64(&s.duration_bits, 0.0);
         s.set_state(PlaybackState::Loading);
@@ -363,7 +395,16 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, secs: f64) {
-        self.send(Cmd::Seek(sanitize(secs)));
+        let secs = sanitize(secs);
+        let s = self.shared();
+        // Idle ignores seeks, so only report the target where the engine will honour it.
+        let seq = if s.state() == PlaybackState::Idle {
+            s.seek_requested.load(Ordering::Acquire)
+        } else {
+            store_f64(&s.pending_seek_bits, secs);
+            s.seek_requested.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        self.send(Cmd::Seek(secs, seq));
     }
 
     /// Linear volume `0.0..=1.0` (same curve as HTML `audio.volume`).
@@ -408,7 +449,7 @@ impl AudioEngine {
         let s = self.shared();
         PlaybackSnapshot {
             state: s.state(),
-            position_secs: load_f64(&s.position_bits),
+            position_secs: s.reported_position(),
             duration_secs: load_f64(&s.duration_bits),
             volume: load_f32(&s.volume_bits),
             muted: s.muted.load(Ordering::Relaxed),
@@ -760,7 +801,10 @@ impl Control {
                 _ => self.resume(),
             },
             Cmd::Stop => self.stop(),
-            Cmd::Seek(secs) => self.seek(secs),
+            Cmd::Seek(secs, seq) => {
+                self.seek(secs);
+                self.shared.settle_seeks_through(seq);
+            }
             Cmd::RateChanged => self.apply_rate_now(),
             Cmd::StreamError(msg) => {
                 log::warn!("[biu-audio] recreating output after stream error: {msg}");
@@ -1418,6 +1462,33 @@ mod tests {
         wait_for(&e, Duration::from_secs(5), |s| {
             s.state == PlaybackState::Playing
         });
+    }
+
+    #[test]
+    fn snapshot_reports_seek_target_immediately_and_never_snaps_back() {
+        let e = null_engine();
+        e.play(tone(10.0), 0.0);
+        wait_for(&e, Duration::from_secs(5), |s| {
+            s.state == PlaybackState::Playing
+        });
+        for target in [7.0, 2.0, 5.5, 0.5] {
+            e.seek(target);
+            // Must not report the pre-seek clock before the engine thread applies the seek.
+            let now = e.snapshot().position_secs;
+            assert!((now - target).abs() < 0.05, "target {target}, got {now}");
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while Instant::now() < deadline {
+                let p = e.snapshot().position_secs;
+                assert!(
+                    (target - 0.05..target + 0.5).contains(&p),
+                    "target {target}, position jumped to {p}"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        // Seeks beyond the end clamp like the engine does.
+        e.seek(99.0);
+        assert!(e.snapshot().position_secs <= 10.0 + 1e-9);
     }
 
     #[test]
