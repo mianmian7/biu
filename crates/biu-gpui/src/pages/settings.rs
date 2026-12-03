@@ -1,5 +1,5 @@
 use super::*;
-use crate::desktop_lyrics::open_or_toggle_desktop_lyrics;
+use crate::desktop_lyrics::{open_or_toggle_desktop_lyrics, set_desktop_lyrics_locked};
 use crate::state::UpdateState;
 use crate::theme::parse_hex_hsla;
 use crate::widgets::section_header;
@@ -434,6 +434,7 @@ impl PagesHost {
         let style = &s.desktop_lyrics_style;
         let lyrics_open = state.windows.desktop_lyrics.is_some();
         let st_dl_toggle = entity.clone();
+        let st_dl_lock = entity.clone();
         let lyrics = group("歌词与桌面歌词", p)
             .child(
                 setting_row("桌面歌词窗口", "独立置顶的透明悬浮歌词窗口", p).child(
@@ -469,14 +470,20 @@ impl PagesHost {
                 p,
                 |s| &mut s.lyrics_font_size,
             ))
-            .child(toggle(
-                entity,
-                "锁定桌面歌词",
-                "开启后桌面歌词鼠标穿透，可在托盘菜单解锁",
-                s.desktop_lyrics_locked,
-                p,
-                |s, v| s.desktop_lyrics_locked = v,
-            ))
+            .child(
+                setting_row(
+                    "锁定桌面歌词",
+                    "开启后桌面歌词鼠标穿透，可在托盘菜单或设置解锁",
+                    p,
+                )
+                .child(
+                    Switch::new("settings-desktop-lyrics-locked")
+                        .checked(s.desktop_lyrics_locked)
+                        .on_click(move |value, _, cx| {
+                            set_desktop_lyrics_locked(&st_dl_lock, *value, cx);
+                        }),
+                ),
+            )
             .child(options(
                 entity,
                 "桌面歌词行数",

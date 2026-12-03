@@ -7,6 +7,7 @@ use crate::theme::parse_hex_hsla;
 use biu_core::LyricLine;
 use biu_core::lyrics::{active_line_index, word_progress};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -91,8 +92,47 @@ pub fn click_through_ex_style(ex: isize, locked: bool) -> isize {
 }
 
 // ---------------------------------------------------------------------------
-// Native click-through
+// Native window configuration & click-through
 // ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+fn configure_native_window(locked: bool) -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowStyleMask};
+    use objc2_foundation::NSString;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let windows = app.windows();
+    let mut applied = false;
+    for i in 0..windows.count() {
+        let w = windows.objectAtIndex(i);
+        if w.title().to_string() == DESKTOP_LYRICS_TITLE {
+            // Strip `Titled` so macOS does not draw a window bezel/border around
+            // the transparent overlay, while keeping `NonactivatingPanel`.
+            let mask = w.styleMask();
+            if mask.contains(NSWindowStyleMask::Titled) {
+                w.setStyleMask(mask & !NSWindowStyleMask::Titled);
+                // Re-assert title so future lookups by title remain reliable
+                // across macOS versions after changing styleMask.
+                w.setTitle(&NSString::from_str(DESKTOP_LYRICS_TITLE));
+            }
+            w.setHasShadow(false);
+            w.setIgnoresMouseEvents(locked);
+            tracing::debug!(
+                opaque = w.isOpaque(),
+                has_shadow = w.hasShadow(),
+                titled = w.styleMask().contains(NSWindowStyleMask::Titled),
+                ignores_mouse_events = w.ignoresMouseEvents(),
+                title = %w.title(),
+                "configured native desktop lyrics window"
+            );
+            applied = true;
+        }
+    }
+    applied
+}
 
 #[cfg(target_os = "macos")]
 fn apply_native_click_through(locked: bool) -> bool {
@@ -108,10 +148,24 @@ fn apply_native_click_through(locked: bool) -> bool {
         let w = windows.objectAtIndex(i);
         if w.title().to_string() == DESKTOP_LYRICS_TITLE {
             w.setIgnoresMouseEvents(locked);
+            tracing::debug!(
+                ignores_mouse_events = w.ignoresMouseEvents(),
+                "updated desktop lyrics click-through"
+            );
             applied = true;
         }
     }
     applied
+}
+
+#[cfg(target_os = "windows")]
+fn configure_native_window(locked: bool) -> bool {
+    apply_native_click_through(locked)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn configure_native_window(locked: bool) -> bool {
+    apply_native_click_through(locked)
 }
 
 #[cfg(target_os = "windows")]
@@ -132,7 +186,9 @@ fn apply_native_click_through(locked: bool) -> bool {
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let next = click_through_ex_style(ex, locked);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        if next != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
         if ex & WS_EX_LAYERED_BITS == 0 && next & WS_EX_LAYERED_BITS != 0 {
             // A freshly layered window is invisible until its attributes are set.
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
@@ -151,7 +207,7 @@ pub fn set_desktop_lyrics_locked(state: &Entity<AppState>, locked: bool, cx: &mu
     state.update(cx, |s, cx| {
         s.update_settings(|st| st.desktop_lyrics_locked = locked, cx);
         let msg = if locked {
-            "桌面歌词已锁定（可在托盘菜单解锁）"
+            "桌面歌词已锁定（可在托盘菜单或设置解锁）"
         } else {
             "桌面歌词已解锁"
         };
@@ -176,13 +232,12 @@ pub fn open_or_toggle_desktop_lyrics(state: Entity<AppState>, cx: &mut App) {
         return;
     }
 
-    let (font, double, translation, locked) = {
+    let (font, double, translation) = {
         let s = &state.read(cx).settings;
         (
             s.desktop_lyrics_font_size.clamp(FONT_MIN, FONT_MAX),
             s.desktop_lyrics_style.layout == "double",
             s.desktop_lyrics_style.show_translation,
-            s.desktop_lyrics_locked,
         )
     };
     let w = DESKTOP_LYRICS_WIDTH;
@@ -214,23 +269,37 @@ pub fn open_or_toggle_desktop_lyrics(state: Entity<AppState>, cx: &mut App) {
     };
 
     let st = state.clone();
-    match gpui_kit::open_window(opts, cx, move |window, cx| {
+    // Open directly via `cx.open_window` instead of `gpui_kit::open_window` so
+    // `gpui_component`'s Root plugin does not paint an opaque theme background
+    // or window border over the transparent desktop lyrics surface.
+    match cx.open_window(opts, move |window, cx| {
         window.set_window_title(DESKTOP_LYRICS_TITLE);
+        window.set_rem_size(cx.theme().font_size);
         cx.new(|cx| DesktopLyricsWindow::new(st, window, cx))
     }) {
-        Ok((handle, _)) => {
+        Ok(handle) => {
             state.update(cx, |s, cx| {
-                s.windows.desktop_lyrics = Some(handle);
+                s.windows.desktop_lyrics = Some(handle.into());
                 if !s.settings.show_desktop_lyrics {
                     s.update_settings(|st| st.show_desktop_lyrics = true, cx);
                 }
                 cx.notify();
             });
-            if locked {
-                cx.defer(|_| {
-                    apply_native_click_through(true);
+            // Run on the main thread outside `App`'s mutable borrow because
+            // updating `NSWindow.styleMask` synchronously triggers AppKit's
+            // `windowDidResize:` callback. Read the latest lock state in case
+            // it toggled before this task ran.
+            let weak = state.downgrade();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let locked = cx.update(|cx| {
+                    weak.upgrade()
+                        .map(|s| s.read(cx).settings.desktop_lyrics_locked)
                 });
-            }
+                if let Some(locked) = locked {
+                    configure_native_window(locked);
+                }
+            })
+            .detach();
         }
         Err(err) => tracing::error!("failed to open desktop lyrics window: {err:#}"),
     }
@@ -291,7 +360,9 @@ fn toolbar_button(id: &'static str, name: IconName) -> Stateful<Div> {
 }
 
 impl Render for DesktopLyricsWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        window.set_rem_size(cx.theme().font_size);
+        let font_family = cx.theme().font_family.clone();
         let s = self.state.read(cx);
         let style = &s.settings.desktop_lyrics_style;
         let font = s
@@ -299,6 +370,13 @@ impl Render for DesktopLyricsWindow {
             .desktop_lyrics_font_size
             .clamp(FONT_MIN, FONT_MAX) as f32;
         let locked = s.settings.desktop_lyrics_locked;
+        if locked {
+            self.hovered = false;
+        }
+        #[cfg(not(target_os = "macos"))]
+        if !window.is_window_hovered() {
+            self.hovered = false;
+        }
         let played_color =
             parse_hex_hsla(&style.played_color).unwrap_or_else(|| rgb(0x1ed760).into());
         let unplayed_color = parse_hex_hsla(&style.unplayed_color).unwrap_or_else(gpui_kit::white);
@@ -414,7 +492,6 @@ impl Render for DesktopLyricsWindow {
             .justify_center()
             .gap(px(2.0))
             .px_5()
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
             .child(text_layer(
                 highlighted.into_any_element(),
                 unplayed_color,
@@ -463,7 +540,10 @@ impl Render for DesktopLyricsWindow {
             .child(
                 div()
                     .id("dl-toolbar")
-                    .occlude()
+                    // Stop left mouse-down from bubbling to `#desktop-lyrics`'s
+                    // `start_window_move` without using `.occlude()`, which would
+                    // occlude the parent hitbox and cause hover flicker.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .flex()
                     .items_center()
                     .gap_1()
@@ -626,20 +706,48 @@ impl Render for DesktopLyricsWindow {
                     })),
             );
 
+        let view = cx.entity().downgrade();
+        // Track window exit via `MouseExitEvent` directly instead of `div.on_hover`:
+        // GPUI does not clear `window.mouse_position` on `MouseExited`, so `on_hover`'s
+        // prepaint hit-test re-fires `hovered = true` on the very next playback frame.
+        let hover_exit_watcher = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let view = view.clone();
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = view.update(cx, |this, cx| {
+                            if this.hovered {
+                                this.hovered = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0();
+
         div()
             .id("desktop-lyrics")
+            .font_family(font_family)
             .size_full()
             .relative()
             .flex()
             .flex_col()
             .rounded(px(16.0))
             .when(hover_ui, |d| d.bg(hsla(0.0, 0.0, 0.05, 0.5)))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if this.hovered != *hovered {
-                    this.hovered = *hovered;
+            .when(!locked, |d| {
+                d.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+            })
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if !this.state.read(cx).settings.desktop_lyrics_locked && !this.hovered {
+                    this.hovered = true;
                     cx.notify();
                 }
             }))
+            .child(hover_exit_watcher)
             .child(content)
             .when(hover_ui, |d| d.child(toolbar))
     }
