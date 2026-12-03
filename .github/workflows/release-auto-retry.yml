@@ -1,0 +1,71 @@
+name: Release auto-retry
+
+# GitHub-hosted macOS arm64 runners intermittently never come online: the job is
+# re-queued and auto-cancelled after ~15 minutes with "The job was not acquired by
+# Runner of type hosted even after multiple attempts" (actions/runner-images#15291).
+# Re-run only those never-started jobs (and the skipped publish job) a few times.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Release run ID to evaluate"
+        required: true
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: Re-run runner-starved jobs
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+      MAX_ATTEMPTS: "4" # original attempt + 3 retries
+    steps:
+      - name: Decide and re-run
+        run: |
+          set -euo pipefail
+          run_json=$(gh api "repos/$REPO/actions/runs/$RUN_ID")
+          attempt=$(jq -r .run_attempt <<<"$run_json")
+          conclusion=$(jq -r .conclusion <<<"$run_json")
+          branch=$(jq -r .head_branch <<<"$run_json")
+          workflow_id=$(jq -r .workflow_id <<<"$run_json")
+          echo "run=$RUN_ID attempt=$attempt conclusion=$conclusion branch=$branch"
+
+          if [ "$conclusion" != "failure" ]; then
+            echo "Run conclusion is '$conclusion'; nothing to retry."; exit 0
+          fi
+          if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::warning::Run $RUN_ID already at attempt $attempt (max $MAX_ATTEMPTS); giving up."; exit 0
+          fi
+
+          # Release uses cancel-in-progress concurrency per ref: re-running a stale run
+          # would cancel the newer one, so only retry the latest run for this ref.
+          latest=$(gh api "repos/$REPO/actions/workflows/$workflow_id/runs?branch=$branch&per_page=1" --jq '.workflow_runs[0].id')
+          if [ "$latest" != "$RUN_ID" ]; then
+            echo "A newer Release run ($latest) exists for '$branch'; not retrying $RUN_ID."; exit 0
+          fi
+
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$attempt/jobs?per_page=100")
+          # Runner-starved: cancelled, no runner ever assigned, zero steps executed.
+          starved=$(jq '[.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "" and ((.steps // []) | length) == 0)] | length' <<<"$jobs")
+          real=$(jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or (.conclusion == "cancelled" and ((.runner_name // "") != "" or ((.steps // []) | length) > 0)))] | length' <<<"$jobs")
+          jq -r '.jobs[] | "  \(.name): \(.conclusion) runner=\(.runner_name // "") steps=\((.steps // []) | length)"' <<<"$jobs"
+
+          if [ "$real" -ne 0 ]; then
+            echo "Found $real job(s) that failed after starting; not a runner-capacity issue. Not retrying."; exit 0
+          fi
+          if [ "$starved" -eq 0 ]; then
+            echo "No runner-starved jobs found; not retrying."; exit 0
+          fi
+
+          echo "::notice::$starved runner-starved job(s) in run $RUN_ID attempt $attempt; re-running failed jobs (next attempt $((attempt + 1))/$MAX_ATTEMPTS)."
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"
