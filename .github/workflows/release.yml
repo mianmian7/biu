@@ -37,9 +37,13 @@ jobs:
         include:
           - name: macos-arm64
             platform_key: macos-aarch64
-            os: macos-15
+            # Cross-compile on macos-15-intel while hosted macos-15 arm64 suffers
+            # capacity starvation (actions/runner-images#15291). Revert to macos-15
+            # and drop skip_tests once hosted arm64 capacity recovers.
+            os: macos-15-intel
             target: aarch64-apple-darwin
             artifact_name: biu-macos-arm64
+            skip_tests: true
           - name: macos-x64
             platform_key: macos-x86_64
             os: macos-15-intel
@@ -95,6 +99,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' }}
 
       - name: Run workspace unit tests
+        if: ${{ !matrix.skip_tests }}
         run: cargo test --workspace --locked
 
       - name: Build biu release binary
@@ -107,6 +112,10 @@ jobs:
           mkdir -p dist-release
           APP_DIR="dist-release/Biu.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          file "target/${{ matrix.target }}/release/biu"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            lipo -archs "target/${{ matrix.target }}/release/biu" | grep -qx 'arm64'
+          fi
           cp "target/${{ matrix.target }}/release/biu" "$APP_DIR/Contents/MacOS/biu"
           chmod +x "$APP_DIR/Contents/MacOS/biu"
           cp assets/icons/icon.icns "$APP_DIR/Contents/Resources/icon.icns"
