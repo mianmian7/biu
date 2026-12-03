@@ -9,7 +9,10 @@ use biu_core::bili::BiliClient;
 use biu_core::download::{DownloadFormat, DownloadManager};
 use biu_core::image_cache::{ImageCache, ThumbSize};
 use biu_core::lyrics::matcher::{SMART_MATCHER_VERSION, auto_match_lyrics, effective_search_title};
-use biu_core::lyrics::{CachedLyrics, LyricsClient, load_cached_lyrics, save_cached_lyrics};
+use biu_core::lyrics::{
+    CachedLyrics, LyricsClient, ensure_romaji_dict, load_cached_lyrics, lyrics_need_romaji_dict,
+    populate_romaji, romaji_dict_path, save_cached_lyrics,
+};
 use biu_core::media_cache::{MediaCache, PreparedAudio};
 use biu_core::store::Store;
 use biu_core::updater::{
@@ -240,6 +243,15 @@ impl Services {
             && !settings.ffmpeg_path.trim().is_empty()
         {
             audio.set_ffmpeg_path(Some(PathBuf::from(settings.ffmpeg_path.trim())));
+        }
+
+        if romaji_dict_path(&data_dir).is_file() {
+            let dict_dir = data_dir.clone();
+            rt.spawn(async move {
+                if let Err(err) = ensure_romaji_dict(dict_dir, None).await {
+                    log::warn!("Failed to preload cached romaji dictionary: {err}");
+                }
+            });
         }
 
         let (media_controls, media_control_rx) =
@@ -1533,15 +1545,21 @@ impl AppState {
                         if let Ok(Some(cached)) = load_cached_lyrics(&services.store, key)
                             && is_usable_cached_lyrics(&cached)
                         {
+                            let is_manual = cached
+                                .extra
+                                .get("manual")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
                             let saved_offset_secs = (cached.offset / 1000.0).clamp(-30.0, 30.0);
                             let mut raw = cached;
                             raw.offset = 0.0;
                             let data = raw.data();
                             if !data.lines.is_empty() {
-                                return Ok::<(LyricsData, f64, bool), anyhow::Error>((
+                                return Ok::<(LyricsData, f64, bool, bool), anyhow::Error>((
                                     data,
                                     saved_offset_secs,
                                     false,
+                                    is_manual,
                                 ));
                             }
                         }
@@ -1556,9 +1574,9 @@ impl AppState {
                 )
                 .await
                 {
-                    return Ok((matched.lyrics, 0.0, true));
+                    return Ok((matched.lyrics, 0.0, true, false));
                 }
-                Ok((LyricsData::default(), 0.0, true))
+                Ok((LyricsData::default(), 0.0, true, false))
             }
         });
         self.lyrics_request.set_abort(token, handle.abort_handle());
@@ -1575,7 +1593,7 @@ impl AppState {
                     matches_current,
                 ) {
                     state.lyrics_loading = false;
-                    if let Ok(Ok((data, saved_offset, fresh))) = res {
+                    if let Ok(Ok((data, saved_offset, fresh, is_manual))) = res {
                         let found = !data.lines.is_empty();
                         if fresh && found {
                             let cached = lyrics_data_to_cached(&data, 0.0, false);
@@ -1589,6 +1607,12 @@ impl AppState {
                         let source_label = lyrics_source_display(data.source.as_deref());
                         state.lyrics = data;
                         state.lyrics_offset_secs = saved_offset;
+                        state.maybe_enrich_romaji_async(
+                            track_id.clone(),
+                            primary_key.clone(),
+                            is_manual,
+                            cx,
+                        );
                         if force_rematch && fresh {
                             if found {
                                 state.show_toast(
@@ -1679,6 +1703,12 @@ impl AppState {
                             save_cached_lyrics(&state.services.store, &primary_key, &cached, true);
                         state.lyrics = data;
                         state.lyrics_offset_secs = 0.0;
+                        state.maybe_enrich_romaji_async(
+                            expected_track_id.clone(),
+                            primary_key.clone(),
+                            true,
+                            cx,
+                        );
                         if matches!(state.modal, ActiveModal::LyricsSearch) {
                             state.close_modal(cx);
                         }
@@ -1738,6 +1768,12 @@ impl AppState {
                             save_cached_lyrics(&state.services.store, &primary_key, &cached, true);
                         state.lyrics = data;
                         state.lyrics_offset_secs = 0.0;
+                        state.maybe_enrich_romaji_async(
+                            expected_track_id.clone(),
+                            primary_key.clone(),
+                            true,
+                            cx,
+                        );
                         if matches!(state.modal, ActiveModal::LyricsSearch) {
                             state.close_modal(cx);
                         }
@@ -1824,6 +1860,12 @@ impl AppState {
                         state.lyrics_loading = false;
                         state.lyrics = aligned.lyrics;
                         state.lyrics_offset_secs = 0.0;
+                        state.maybe_enrich_romaji_async(
+                            expected_track_id.clone(),
+                            primary_key.clone(),
+                            false,
+                            cx,
+                        );
                         state.show_toast(
                             format!(
                                 "自动对齐成功（偏移 {:+.2}s · 置信度 {:.0}%）",
@@ -1841,6 +1883,62 @@ impl AppState {
                 state.notify_playback(cx);
             });
         })
+        .detach();
+    }
+
+    fn maybe_enrich_romaji_async(
+        &mut self,
+        track_id: String,
+        cache_key: String,
+        manual_cache: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !lyrics_need_romaji_dict(&self.lyrics.lines) {
+            return;
+        }
+        let services = self.services.clone();
+        let data_dir = services.store.directory().to_path_buf();
+        let proxy = Some(self.settings.proxy_settings.clone());
+        let handle = services
+            .rt
+            .spawn(async move { ensure_romaji_dict(data_dir, proxy).await });
+
+        cx.spawn(
+            async move |this: WeakEntity<Self>, cx: &mut AsyncApp| match handle.await {
+                Ok(Ok(true)) => {
+                    let _ = this.update(cx, |state, cx| {
+                        if !state.current_track().is_some_and(|t| t.id == track_id) {
+                            return;
+                        }
+                        if !lyrics_need_romaji_dict(&state.lyrics.lines) {
+                            return;
+                        }
+                        populate_romaji(&mut state.lyrics.lines);
+                        if !state.lyrics.lines.is_empty() && !cache_key.is_empty() {
+                            let cached = lyrics_data_to_cached(
+                                &state.lyrics,
+                                state.lyrics_offset_secs * 1000.0,
+                                manual_cache,
+                            );
+                            let _ = save_cached_lyrics(
+                                &state.services.store,
+                                &cache_key,
+                                &cached,
+                                manual_cache,
+                            );
+                        }
+                        state.notify_playback(cx);
+                    });
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    log::warn!("Failed to prepare romaji dictionary: {err}");
+                }
+                Err(err) => {
+                    log::warn!("Romaji dictionary task failed: {err}");
+                }
+            },
+        )
         .detach();
     }
 

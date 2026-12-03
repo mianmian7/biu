@@ -377,14 +377,7 @@ impl BiliClient {
             return Ok(None);
         }
         lines.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-        for line in &mut lines {
-            if line.romaji.is_none() {
-                let roma = crate::lyrics::kana_to_romaji(&line.text);
-                if roma != line.text && !roma.trim().is_empty() {
-                    line.romaji = Some(roma);
-                }
-            }
-        }
+        crate::lyrics::populate_romaji(&mut lines);
         Ok(Some(LyricsData {
             lines,
             source: Some("bilibili-cc".into()),

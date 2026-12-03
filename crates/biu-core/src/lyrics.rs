@@ -9,7 +9,10 @@ use url::Url;
 
 pub mod matcher;
 mod romaji;
-pub use romaji::kana_to_romaji;
+pub use romaji::{
+    ensure_romaji_dict, is_japanese_lyrics, is_romaji_dict_loaded, kana_to_romaji,
+    lyrics_need_romaji_dict, populate_romaji, romaji_dict_path,
+};
 
 const NETEASE: &str = "https://interface.music.163.com";
 const QQMUSIC: &str = "https://c.y.qq.com";
@@ -240,11 +243,17 @@ impl LyricsClient {
             data["code"]
         );
         let text = |key: &str| data[key]["lyric"].as_str().unwrap_or_default();
-        let mut lyrics = parse_lyrics(text("lrc"), text("yrc"), text("tlyric"), text("romalrc"));
+        let mut lyrics = parse_lyrics_without_romaji_fallback(
+            text("lrc"),
+            text("yrc"),
+            text("tlyric"),
+            text("romalrc"),
+        );
         if lyrics.lines.iter().any(|line| !line.words.is_empty()) {
             apply_companions(&mut lyrics.lines, text("ytlrc"), false);
             apply_companions(&mut lyrics.lines, text("yromalrc"), true);
         }
+        populate_romaji(&mut lyrics.lines);
         lyrics.source = Some("netease".into());
         Ok(lyrics)
     }
@@ -262,7 +271,7 @@ impl LyricsClient {
                 ..LyricLine::default()
             });
         }
-        add_romaji(&mut lines);
+        populate_romaji(&mut lines);
         Ok(LyricsData {
             lines,
             source: Some("lrclib".into()),
@@ -539,18 +548,28 @@ pub fn parse_yrc(source: &str) -> Vec<LyricLine> {
     lines
 }
 
-pub fn parse_lyrics(lrc: &str, yrc: &str, translation: &str, romaji: &str) -> LyricsData {
+fn parse_lyrics_without_romaji_fallback(
+    lrc: &str,
+    yrc: &str,
+    translation: &str,
+    romaji: &str,
+) -> LyricsData {
     let mut lines = parse_yrc(yrc);
     if lines.is_empty() {
         lines = parse_lrc(lrc);
     }
     apply_companions(&mut lines, translation, false);
     apply_companions(&mut lines, romaji, true);
-    add_romaji(&mut lines);
     LyricsData {
         lines,
         source: None,
     }
+}
+
+pub fn parse_lyrics(lrc: &str, yrc: &str, translation: &str, romaji: &str) -> LyricsData {
+    let mut lyrics = parse_lyrics_without_romaji_fallback(lrc, yrc, translation, romaji);
+    populate_romaji(&mut lyrics.lines);
+    lyrics
 }
 
 fn apply_companions(lines: &mut [LyricLine], companion: &str, romaji: bool) {
@@ -580,14 +599,6 @@ fn apply_companions(lines: &mut [LyricLine], companion: &str, romaji: bool) {
             };
             *field = Some(matched.text.clone());
             from += offset + 1;
-        }
-    }
-}
-
-fn add_romaji(lines: &mut [LyricLine]) {
-    for line in lines {
-        if line.romaji.is_none() && romaji::contains_kana(&line.text) {
-            line.romaji = Some(kana_to_romaji(&line.text));
         }
     }
 }
