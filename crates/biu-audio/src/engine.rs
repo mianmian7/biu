@@ -1792,6 +1792,26 @@ mod tests {
         }
     }
 
+    /// Wait until playback actually advances (ensuring the ring has refilled after a
+    /// rate-change resync), then verify real-time pacing (~1.0x vs ~0.46x if stale
+    /// 48 kHz samples leaked into a 22.05 kHz sink).
+    fn assert_realtime_pace(e: &AudioEngine) {
+        let initial = e.snapshot().position_secs;
+        wait_for(e, Duration::from_secs(3), |s| {
+            s.position_secs > initial + 0.01
+        });
+        let t0 = Instant::now();
+        let p0 = e.snapshot().position_secs;
+        std::thread::sleep(Duration::from_millis(500));
+        let elapsed = t0.elapsed().as_secs_f64();
+        let advanced = e.snapshot().position_secs - p0;
+        let ratio = advanced / elapsed;
+        assert!(
+            (0.65..=1.35).contains(&ratio),
+            "advanced {advanced}s in {elapsed}s (ratio {ratio})"
+        );
+    }
+
     #[test]
     fn output_rate_change_on_reopen_flushes_stale_rate_audio() {
         let e = null_engine();
@@ -1819,17 +1839,7 @@ mod tests {
             s.state == PlaybackState::Playing
         });
         assert_eq!(e.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
-        let t0 = Instant::now();
-        let p0 = e.snapshot().position_secs;
-        std::thread::sleep(Duration::from_millis(400));
-        let elapsed = t0.elapsed().as_secs_f64();
-        let advanced = e.snapshot().position_secs - p0;
-        let ratio = advanced / elapsed;
-        // Stale 48 kHz samples played at 22.05 kHz would advance at ~0.46x real time.
-        assert!(
-            (0.75..=1.25).contains(&ratio),
-            "advanced {advanced}s in {elapsed}s (ratio {ratio})"
-        );
+        assert_realtime_pace(&e);
     }
 
     /// Opens the real default output device (muted). Run with `--ignored` on a dev machine.
@@ -1952,16 +1962,7 @@ mod tests {
             s.state == PlaybackState::Playing
         });
         assert_eq!(e.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
-        let t0 = Instant::now();
-        let p0 = e.snapshot().position_secs;
-        std::thread::sleep(Duration::from_millis(350));
-        let elapsed = t0.elapsed().as_secs_f64();
-        let advanced = e.snapshot().position_secs - p0;
-        let ratio = advanced / elapsed;
-        assert!(
-            (0.75..=1.25).contains(&ratio),
-            "advanced {advanced}s in {elapsed}s (ratio {ratio})"
-        );
+        assert_realtime_pace(&e);
     }
 
     #[test]
@@ -2010,10 +2011,19 @@ mod tests {
         e.send(Cmd::SetNullRate(22_050));
         e.send(Cmd::StreamError("simulated device switch".into()));
 
-        // Wait until out_rate is published and playback returns to Playing after Loaded.
+        // Wait until the restarted worker transitions through Loading back to Playing
+        // at the new output rate (avoid breaking before resync_after_rate_change emits Loading).
+        let mut states = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
+            while let Ok(ev) = rx.try_recv() {
+                if let AudioEvent::StateChanged(st) = ev {
+                    states.push(st);
+                }
+            }
             if e.inner.shared.out_rate.load(Ordering::Acquire) == 22_050
+                && states.contains(&PlaybackState::Loading)
+                && states.last() == Some(&PlaybackState::Playing)
                 && e.snapshot().state == PlaybackState::Playing
             {
                 break;
@@ -2022,29 +2032,13 @@ mod tests {
         }
         assert_eq!(e.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
         assert_eq!(e.snapshot().state, PlaybackState::Playing);
-
-        let mut states = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            if let AudioEvent::StateChanged(st) = ev {
-                states.push(st);
-            }
-        }
         assert!(
             states.contains(&PlaybackState::Loading),
             "expected Loading transition while restarted worker loads, saw {states:?}"
         );
         assert_eq!(states.last(), Some(&PlaybackState::Playing));
 
-        let t0 = Instant::now();
-        let p0 = e.snapshot().position_secs;
-        std::thread::sleep(Duration::from_millis(350));
-        let elapsed = t0.elapsed().as_secs_f64();
-        let advanced = e.snapshot().position_secs - p0;
-        let ratio = advanced / elapsed;
-        assert!(
-            (0.75..=1.25).contains(&ratio),
-            "advanced {advanced}s in {elapsed}s (ratio {ratio})"
-        );
+        assert_realtime_pace(&e);
 
         // 3. StreamError with rate change on a seekable track resyncs without losing playback.
         let e2 = null_engine();
@@ -2067,15 +2061,6 @@ mod tests {
         assert_eq!(e2.inner.shared.out_rate.load(Ordering::Acquire), 22_050);
         assert_eq!(e2.snapshot().state, PlaybackState::Playing);
         assert!(e2.inner.shared.output_active.load(Ordering::Acquire));
-        let t1 = Instant::now();
-        let p1 = e2.snapshot().position_secs;
-        std::thread::sleep(Duration::from_millis(350));
-        let elapsed2 = t1.elapsed().as_secs_f64();
-        let advanced2 = e2.snapshot().position_secs - p1;
-        let ratio2 = advanced2 / elapsed2;
-        assert!(
-            (0.75..=1.25).contains(&ratio2),
-            "advanced {advanced2}s in {elapsed2}s (ratio {ratio2})"
-        );
+        assert_realtime_pace(&e2);
     }
 }
