@@ -62,6 +62,32 @@ pub fn default_store_value(name: &str) -> Value {
     }
 }
 
+fn is_manual_lyrics_entry(entry: &Value) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+    obj.get("source").and_then(Value::as_str) == Some("manual")
+        || obj.get("manual").and_then(Value::as_bool) == Some(true)
+}
+
+fn preserve_manual_lyrics(previous: &Value, incoming: &Value) -> Value {
+    let Some(inc_obj) = incoming.as_object() else {
+        return incoming.clone();
+    };
+    let prev_obj = previous.as_object();
+    let mut out = serde_json::Map::new();
+    for (key, entry) in inc_obj {
+        if prev_obj
+            .and_then(|p| p.get(key))
+            .is_some_and(is_manual_lyrics_entry)
+        {
+            continue;
+        }
+        out.insert(key.clone(), entry.clone());
+    }
+    Value::Object(out)
+}
+
 pub fn mark_manual_edits(previous: &Value, incoming: &Value) -> Value {
     let Some(inc_obj) = incoming.as_object() else {
         return incoming.clone();
@@ -157,8 +183,12 @@ impl Store {
         ensure!(value.is_object(), "store value must be a JSON object");
         let _lock = WRITE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let mut current = self.read(name)?;
-        let updates = if mark_manual && name == "lyrics-cache" {
-            mark_manual_edits(&current, &value)
+        let updates = if name == "lyrics-cache" {
+            if mark_manual {
+                mark_manual_edits(&current, &value)
+            } else {
+                preserve_manual_lyrics(&current, &value)
+            }
         } else {
             value
         };
@@ -333,6 +363,24 @@ mod tests {
             json!({"BV:2":{"lyrics":"new","source":"auto"}}),
         )?;
         assert_eq!(store.read("lyrics-cache")?["BV:2"]["source"], "manual");
+        store.merge(
+            "lyrics-cache",
+            json!({"BV:2":{"lyrics":"auto-overwrite","source":"auto"}}),
+            false,
+        )?;
+        assert_eq!(store.read("lyrics-cache")?["BV:2"]["lyrics"], "new");
+        assert_eq!(store.read("lyrics-cache")?["BV:2"]["source"], "manual");
+        store.merge(
+            "lyrics-cache",
+            json!({"BV:3":{"lyrics":"flag-manual","manual":true,"source":"netease"}}),
+            false,
+        )?;
+        store.merge(
+            "lyrics-cache",
+            json!({"BV:3":{"lyrics":"auto-overwrite","source":"auto"}}),
+            false,
+        )?;
+        assert_eq!(store.read("lyrics-cache")?["BV:3"]["lyrics"], "flag-manual");
         Ok(())
     }
 }

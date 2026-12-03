@@ -1082,4 +1082,100 @@ mod tests {
         server.await??;
         Ok(())
     }
+
+    #[test]
+    fn media_content_type_normalizes_octet_stream_and_distinguishes_aac_from_mp4() {
+        assert_eq!(
+            media_content_type(Some("application/octet-stream"), "/track.aac"),
+            "audio/aac"
+        );
+        assert_eq!(media_content_type(None, "/track.aac"), "audio/aac");
+        assert_eq!(
+            media_content_type(Some("application/octet-stream"), "/chunk.m4s"),
+            "audio/mp4"
+        );
+        assert_eq!(
+            media_content_type(Some("binary/octet-stream"), "/song.m4a"),
+            "audio/mp4"
+        );
+        assert_eq!(media_content_type(None, "/video.mp4"), "video/mp4");
+        assert_eq!(
+            media_content_type(Some("audio/flac"), "/song.m4s"),
+            "audio/flac"
+        );
+        assert!(!valid_content_type("text/html; charset=utf-8"));
+        assert!(!valid_content_type("application/octet-stream"));
+        assert!(valid_content_type("audio/aac"));
+        assert!(valid_content_type("audio/mp4"));
+    }
+
+    #[tokio::test]
+    async fn rejects_gzip_encoding_and_html_responses_without_poisoning_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(MediaCache::new(dir.path())?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let server = tokio::spawn(async move {
+            let responses: &[(&str, &[u8])] = &[
+                (
+                    "/gzip.m4s",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\n\x1f\x8b\x08\x00",
+                ),
+                (
+                    "/html.m4s",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html>err</html>",
+                ),
+                (
+                    "/html.m4s",
+                    b"HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nGOOD",
+                ),
+            ];
+            for (expected_path, body) in responses {
+                let (mut socket, _) = listener.accept().await?;
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(socket.read_u8().await?);
+                }
+                let text = String::from_utf8_lossy(&req);
+                assert!(text.contains(&format!("GET {expected_path} ")));
+                assert!(
+                    text.to_ascii_lowercase()
+                        .contains("accept-encoding: identity"),
+                    "missing identity Accept-Encoding header: {text}"
+                );
+                socket.write_all(body).await?;
+            }
+            Ok::<_, io::Error>(())
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let gzip_url = Url::parse(&format!("http://{addr}/gzip.m4s"))?;
+        assert!(
+            cache
+                .prepare_audio_file(gzip_url, client.clone(), |_| true)
+                .await
+                .is_err()
+        );
+
+        let html_url = Url::parse(&format!("http://{addr}/html.m4s"))?;
+        assert!(
+            cache
+                .prepare_audio_file(html_url.clone(), client.clone(), |_| true)
+                .await
+                .is_err()
+        );
+
+        // Poisoned legacy cache entry with text/html metadata must be ignored and re-fetched.
+        let key = MediaCache::key(&html_url);
+        std::fs::write(dir.path().join(format!("{key}.audio")), b"<html>bad</html>")?;
+        std::fs::write(
+            dir.path().join(format!("{key}.json")),
+            r#"{"content_type":"text/html","total_len":16}"#,
+        )?;
+        let recovered = cache.prepare_audio_file(html_url, client, |_| true).await?;
+        assert_eq!(read_audio(recovered).await?, b"GOOD");
+        server.await??;
+        Ok(())
+    }
 }

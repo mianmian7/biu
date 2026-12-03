@@ -30,6 +30,51 @@ use titles::{has_word, normalize, strong_match, without_trailing_note};
 
 const DECODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_AUDIO_SECS: usize = 30 * 60;
+pub const VERIFY_MIN_SINGLE: f64 = 0.5;
+pub const VERIFY_MIN_AMBIGUOUS: f64 = 0.72;
+pub const AMBIGUOUS_TIE_MARGIN: f64 = 0.05;
+
+fn is_rejected_non_song_title(title: &str) -> bool {
+    contains_any(
+        title,
+        &[
+            "合集",
+            "全集",
+            "串烧",
+            "串燒",
+            "メドレー",
+            "全曲",
+            "教程",
+            "教学",
+            "教學",
+            "乐谱",
+            "樂譜",
+        ],
+    ) || has_word(title, "medley")
+        || has_word(title, "playlist")
+}
+
+fn select_verified_match<T>(
+    mut matches: Vec<(f64, T)>,
+    ambiguous: bool,
+    same_lyrics_fn: impl Fn(&T, &T) -> bool,
+) -> Option<T> {
+    matches.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+    let (score, result) = matches.first()?;
+    let tied = matches.get(1).is_some_and(|(second, other)| {
+        score - second < AMBIGUOUS_TIE_MARGIN && !same_lyrics_fn(result, other)
+    });
+    let threshold = if ambiguous {
+        VERIFY_MIN_AMBIGUOUS
+    } else {
+        VERIFY_MIN_SINGLE
+    };
+    if *score >= threshold && !tied {
+        Some(matches.remove(0).1)
+    } else {
+        None
+    }
+}
 
 pub struct AutoLyrics<'a> {
     pub bili: &'a BiliClient,
@@ -61,23 +106,7 @@ pub async fn run_auto_lyrics(
         "a song title is needed for auto lyrics"
     );
     ensure!(
-        !contains_any(
-            title,
-            &[
-                "合集",
-                "全集",
-                "串烧",
-                "串燒",
-                "メドレー",
-                "全曲",
-                "教程",
-                "教学",
-                "教學",
-                "乐谱",
-                "樂譜"
-            ]
-        ) && !has_word(title, "medley")
-            && !has_word(title, "playlist"),
+        !is_rejected_non_song_title(title),
         "title describes a collection or tutorial"
     );
     let ffmpeg = find_ffmpeg(client.ffmpeg)
@@ -156,7 +185,7 @@ pub async fn run_auto_lyrics(
         })
         .await?;
         matches.push((score, aligned));
-        if !ambiguous && score >= 0.5 {
+        if !ambiguous && score >= VERIFY_MIN_SINGLE {
             break;
         }
     }
@@ -165,14 +194,10 @@ pub async fn run_auto_lyrics(
     {
         return Ok(result);
     }
-    matches.sort_by(|(a, _), (b, _)| b.total_cmp(a));
-    if let Some((score, result)) = matches.first() {
-        let tied = matches.get(1).is_some_and(|(second, other)| {
-            score - second < 0.05 && !same_lyrics(&result.lyrics, &other.lyrics)
-        });
-        if *score >= if ambiguous { 0.72 } else { 0.5 } && !tied {
-            return Ok(matches.remove(0).1);
-        }
+    if let Some(selected) =
+        select_verified_match(matches, ambiguous, |a, b| same_lyrics(&a.lyrics, &b.lyrics))
+    {
+        return Ok(selected);
     }
     bail!("no reference audio aligned confidently with the recording")
 }
@@ -844,5 +869,55 @@ mod tests {
         assert_eq!(audio.duration_secs, 0.5);
         assert!(audio.energy.iter().all(|energy| *energy > 0.1));
         Ok(())
+    }
+
+    #[test]
+    fn verification_gates_enforce_thresholds_ambiguity_ties_and_non_song_titles() {
+        assert!(is_rejected_non_song_title("日语歌单合集 100首"));
+        assert!(is_rejected_non_song_title("Anime Medley 2026"));
+        assert!(is_rejected_non_song_title("吉他教学 完整版"));
+        assert!(!is_rejected_non_song_title("空の箱 Live"));
+
+        // Single-candidate threshold boundary: 0.5 accepted; 0.499 / 0.437 / 0.287 rejected.
+        assert_eq!(
+            select_verified_match(vec![(0.5, "ok")], false, |a, b| a == b),
+            Some("ok")
+        );
+        for low in [0.499, 0.437, 0.287] {
+            assert_eq!(
+                select_verified_match(vec![(low, "low")], false, |a, b| a == b),
+                None,
+                "score {low} must be rejected"
+            );
+        }
+        // Fallback succeeds when a later candidate clears 0.5.
+        assert_eq!(
+            select_verified_match(
+                vec![(0.437, "v1"), (0.287, "v2"), (0.9, "v3")],
+                false,
+                |a, b| a == b
+            ),
+            Some("v3")
+        );
+
+        // Ambiguous candidates require >= 0.72 and >= 0.05 lead unless lyrics match.
+        assert_eq!(
+            select_verified_match(vec![(0.71, "a")], true, |a, b| a == b),
+            None
+        );
+        assert_eq!(
+            select_verified_match(vec![(0.72, "a"), (0.60, "b")], true, |a, b| a == b),
+            Some("a")
+        );
+        assert_eq!(
+            select_verified_match(vec![(0.78, "a"), (0.75, "b")], true, |a, b| a == b),
+            None,
+            "close distinct lyrics must be rejected"
+        );
+        assert_eq!(
+            select_verified_match(vec![(0.78, "a"), (0.75, "b")], true, |_, _| true),
+            Some("a"),
+            "close candidates with identical lyrics may merge"
+        );
     }
 }

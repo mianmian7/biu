@@ -60,12 +60,15 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add clippy
+          rustup component add clippy rustfmt
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: biu-ci-${{ matrix.name }}
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

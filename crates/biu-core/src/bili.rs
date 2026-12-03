@@ -286,10 +286,15 @@ pub struct BiliClient {
 
 impl BiliClient {
     pub fn open(store: &Store) -> Result<Self> {
-        Self::new(
-            store.directory().join("cookies.json"),
-            Some(store.app_settings()?.proxy_settings),
-        )
+        let cookie_path = store.directory().join("cookies.json");
+        let proxy = store.app_settings()?.proxy_settings;
+        match Self::new(cookie_path.clone(), Some(proxy)) {
+            Ok(client) => Ok(client),
+            Err(err) => {
+                log::warn!("saved proxy settings are invalid ({err}); starting without proxy");
+                Self::new(cookie_path, None)
+            }
+        }
     }
 
     pub fn new(cookie_path: PathBuf, proxy: Option<ProxySettings>) -> Result<Self> {
@@ -763,6 +768,124 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(path)?.permissions().mode() & 0o777, 0o600);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn host_allowlists_reject_untrusted_hosts_userinfo_and_non_http_schemes() {
+        assert!(is_bili_api_url_allowed(
+            &Url::parse("https://api.bilibili.com/x/web-interface/nav").unwrap()
+        ));
+        assert!(!is_bili_api_url_allowed(
+            &Url::parse("https://evil-bilibili.com/x").unwrap()
+        ));
+        assert!(!is_bili_api_url_allowed(
+            &Url::parse("https://user:pass@api.bilibili.com/x").unwrap()
+        ));
+        assert!(!is_bili_api_url_allowed(
+            &Url::parse("ftp://api.bilibili.com/x").unwrap()
+        ));
+
+        assert!(is_bili_audio_cdn_host("upos-sz-mirrorcoso1.bilivideo.com"));
+        assert!(is_bili_audio_cdn_host("upos-hz-mirrorakam.akamaized.net"));
+        assert!(is_bili_audio_cdn_host("upos-sg-mirror.akamaized.net"));
+        assert!(!is_bili_audio_cdn_host("evil.akamaized.net"));
+        assert!(!is_bili_audio_cdn_host("evil.example.com"));
+    }
+
+    #[test]
+    fn open_falls_back_to_direct_on_invalid_saved_proxy_while_update_rejects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path());
+        std::fs::write(
+            dir.path().join("app-settings.json"),
+            r#"{
+                "appSettings": {
+                    "proxySettings": {
+                        "type": "http",
+                        "host": "http://127.0.0.1",
+                        "port": 7890
+                    }
+                }
+            }"#,
+        )?;
+        let client = BiliClient::open(&store)?;
+        let bad_proxy = ProxySettings {
+            proxy_type: "http".into(),
+            host: Some("http://127.0.0.1".into()),
+            port: Some(7890),
+            username: None,
+            password: None,
+        };
+        assert!(client.update_proxy(Some(bad_proxy)).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn media_client_follows_registered_dynamic_redirect_and_rejects_unregistered()
+    -> Result<()> {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_port = target_listener.local_addr()?.port();
+        let target_server = tokio::spawn(async move {
+            let (mut socket, _) = target_listener.accept().await?;
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(socket.read_u8().await?);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await?;
+            Ok::<_, std::io::Error>(())
+        });
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let redirect_addr = redirect_listener.local_addr()?;
+        let redirect_server = tokio::spawn(async move {
+            for location in [
+                format!("http://localhost:{target_port}/audio.m4s"),
+                "http://unregistered.invalid/audio.m4s".to_string(),
+            ] {
+                let (mut socket, _) = redirect_listener.accept().await?;
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(socket.read_u8().await?);
+                }
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(resp.as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+
+        let dir = tempfile::tempdir()?;
+        let client = BiliClient::new(dir.path().join("cookies.json"), None)?;
+        {
+            let mut hosts = client.media_hosts.write().unwrap();
+            hosts.insert("127.0.0.1".into());
+            hosts.insert("localhost".into());
+        }
+        let media = client.media_client();
+        let ok_body = media
+            .get(format!("http://{redirect_addr}/step1.m4s"))
+            .send()
+            .await?
+            .text()
+            .await?;
+        assert_eq!(ok_body, "ok");
+
+        let rejected = media
+            .get(format!("http://{redirect_addr}/step2.m4s"))
+            .send()
+            .await;
+        assert!(rejected.is_err(), "redirect to unregistered host must fail");
+        target_server.await??;
+        redirect_server.await??;
         Ok(())
     }
 }
