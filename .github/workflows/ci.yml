@@ -26,8 +26,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macos-arm64
-            os: macos-15
+          - name: macos-x64
+            # Use macos-15-intel while hosted macos-15 arm64 suffers capacity
+            # starvation (actions/runner-images#15291). Revert to macos-arm64 /
+            # macos-15 once hosted arm64 capacity recovers.
+            os: macos-15-intel
           - name: linux-x64
             os: ubuntu-24.04
           - name: windows-x64

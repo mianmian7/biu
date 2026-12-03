@@ -2,13 +2,11 @@ name: Release
 
 on:
   push:
-    branches: [master]
     tags:
       - "v*"
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
-      - "screenshots/**"
+  schedule:
+    # Daily at 03:00 UTC (11:00 CST / 12:00 JST, off-peak for NA GitHub runners).
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       channel:
@@ -27,8 +25,58 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  gate:
+    name: Check release trigger
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'schedule'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether to build
+        id: check
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Non-scheduled event (${{ github.event_name }}); proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git fetch --no-tags --force origin +refs/tags/nightly:refs/tags/nightly 2>/dev/null || true
+          if ! git rev-parse --verify -q refs/tags/nightly^{commit} >/dev/null; then
+            echo "No existing nightly tag; proceeding with build."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          nightly_sha=$(git rev-parse refs/tags/nightly^{commit})
+          head_sha=$(git rev-parse HEAD)
+          if [ "$nightly_sha" = "$head_sha" ]; then
+            echo "nightly already points to HEAD ($head_sha); skipping scheduled build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if changed=$(git diff --name-only "$nightly_sha..$head_sha" -- . ':!docs/**' ':!*.md' ':!screenshots/**' ':!.github/**' 2>/dev/null); then
+            if [ -z "$changed" ]; then
+              echo "Only docs/screenshots/workflow files changed since nightly ($nightly_sha); skipping scheduled build."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          echo "Code changes detected since nightly ($nightly_sha -> $head_sha); proceeding with build."
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build Biu (${{ matrix.name }})
+    needs: [gate]
+    if: ${{ needs.gate.outputs.should_build == 'true' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -96,7 +144,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: biu-release-${{ matrix.target }}
-          save-if: ${{ github.event_name == 'push' }}
 
       - name: Run workspace unit tests
         if: ${{ !matrix.skip_tests }}
