@@ -1178,4 +1178,41 @@ mod tests {
         server.await??;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn committing_audio_removes_stale_legacy_bin_sibling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = Arc::new(MediaCache::new(dir.path())?);
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = Url::parse(&format!("http://{}/legacy.m4s", listener.local_addr()?))?;
+        let key = MediaCache::key(&url);
+        let legacy_bin = dir.path().join(format!("{key}.bin"));
+        std::fs::write(&legacy_bin, b"stale-bin")?;
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(socket.read_u8().await?);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Type: audio/mp4\r\nConnection: close\r\n\r\nDATA",
+                )
+                .await?;
+            Ok::<_, io::Error>(())
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let audio = cache.prepare_audio_file(url, client, |_| true).await?;
+        assert_eq!(read_audio(audio).await?, b"DATA");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(dir.path().join(format!("{key}.audio")).exists());
+        assert!(
+            !legacy_bin.exists(),
+            "committing .audio must remove stale legacy .bin sibling"
+        );
+        server.await??;
+        Ok(())
+    }
 }

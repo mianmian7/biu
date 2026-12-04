@@ -122,6 +122,58 @@ fn build_media_client(
     build_client(cookies, proxy, policy)
 }
 
+/// Apply optional user proxy settings to a `reqwest::ClientBuilder`.
+///
+/// - `None` preserves default builder behavior (including environment proxy variables).
+/// - `none`, empty/whitespace-only host, missing host/port, or port `0` disables proxying.
+/// - Valid `http`, `socks4`, and `socks5` hosts (including bare or bracketed IPv6) are applied
+///   with optional basic authentication; malformed hosts or unsupported proxy types return `Err`.
+pub(crate) fn apply_proxy_settings(
+    builder: reqwest::ClientBuilder,
+    proxy: Option<&ProxySettings>,
+) -> Result<reqwest::ClientBuilder, String> {
+    let Some(p) = proxy else {
+        return Ok(builder);
+    };
+    let p_type = p.proxy_type.trim().to_ascii_lowercase();
+    if matches!(p_type.as_str(), "" | "none") {
+        return Ok(builder.no_proxy());
+    }
+    let scheme = match p_type.as_str() {
+        "http" => "http",
+        "socks4" => "socks4",
+        "socks5" => "socks5",
+        _ => return Err(format!("unsupported proxy type: {p_type}")),
+    };
+    let Some(raw_host) = p.host.as_deref() else {
+        return Ok(builder.no_proxy());
+    };
+    let host = raw_host.trim();
+    let Some(port) = p.port.filter(|&port| port > 0) else {
+        return Ok(builder.no_proxy());
+    };
+    if host.is_empty() {
+        return Ok(builder.no_proxy());
+    }
+    if host.chars().any(char::is_whitespace) {
+        return Err("invalid proxy host".to_string());
+    }
+    let formatted_host = if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        format!("[{ip}]")
+    } else {
+        // Reject schemes, credentials, ports, paths, and unbalanced IPv6 brackets.
+        url::Host::parse(host).map_err(|_| "invalid proxy host".to_string())?;
+        host.to_string()
+    };
+    let proxy_url = format!("{scheme}://{formatted_host}:{port}");
+    let mut req_proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| e.to_string())?;
+    if let Some(user) = p.username.as_deref().filter(|u| !u.is_empty()) {
+        let pass = p.password.as_deref().unwrap_or("");
+        req_proxy = req_proxy.basic_auth(user, pass);
+    }
+    Ok(builder.proxy(req_proxy))
+}
+
 fn build_client(
     cookies: Arc<CookieStoreMutex>,
     proxy: Option<&ProxySettings>,
@@ -137,7 +189,7 @@ fn build_client(
         HeaderValue::from_static(BILI_ORIGIN),
     );
 
-    let mut builder = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .pool_max_idle_per_host(2)
         .pool_idle_timeout(Duration::from_secs(30))
         .cookie_provider(cookies)
@@ -147,39 +199,9 @@ fn build_client(
         .redirect(redirect)
         .default_headers(default_headers);
 
-    if let Some(p) = proxy {
-        let p_type = p.proxy_type.trim().to_ascii_lowercase();
-        if matches!(p_type.as_str(), "http" | "socks4" | "socks5") {
-            if let (Some(host), Some(port)) = (p.host.as_deref(), p.port) {
-                let host = host.trim();
-                if !host.is_empty() && port > 0 {
-                    // A host must not be interpreted as URL credentials, a scheme, or a path.
-                    url::Host::parse(host).map_err(|_| "invalid proxy host".to_string())?;
-                    let scheme = match p_type.as_str() {
-                        "http" => "http",
-                        "socks4" => "socks4",
-                        _ => "socks5",
-                    };
-                    let proxy_url = format!("{scheme}://{host}:{port}");
-                    let mut req_proxy =
-                        reqwest::Proxy::all(&proxy_url).map_err(|e| e.to_string())?;
-                    if let Some(user) = p.username.as_deref().filter(|u| !u.is_empty()) {
-                        let pass = p.password.as_deref().unwrap_or("");
-                        req_proxy = req_proxy.basic_auth(user, pass);
-                    }
-                    builder = builder.proxy(req_proxy);
-                } else {
-                    builder = builder.no_proxy();
-                }
-            } else {
-                builder = builder.no_proxy();
-            }
-        } else {
-            builder = builder.no_proxy();
-        }
-    }
-
-    builder.build().map_err(|e| e.to_string())
+    apply_proxy_settings(builder, proxy)?
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 pub fn compute_bili_ticket_hexsign(ts: u64) -> String {
@@ -886,6 +908,129 @@ mod tests {
         assert!(rejected.is_err(), "redirect to unregistered host must fail");
         target_server.await??;
         redirect_server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn apply_proxy_settings_validates_ipv6_whitespace_schemes_and_routes_auth() -> Result<()>
+    {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        // Whitespace-only host, port 0, and none must degrade to direct (Ok).
+        for direct in [
+            ProxySettings {
+                proxy_type: "http".into(),
+                host: Some("   ".into()),
+                port: Some(7890),
+                ..Default::default()
+            },
+            ProxySettings {
+                proxy_type: "http".into(),
+                host: Some("127.0.0.1".into()),
+                port: Some(0),
+                ..Default::default()
+            },
+            ProxySettings {
+                proxy_type: "none".into(),
+                host: Some("http://ignored".into()),
+                port: Some(7890),
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                apply_proxy_settings(reqwest::Client::builder(), Some(&direct)).is_ok(),
+                "direct setting should succeed: {direct:?}"
+            );
+        }
+
+        // Bare and bracketed IPv6 hosts are accepted.
+        for host in ["::1", "[::1]", " 127.0.0.1 "] {
+            let valid = ProxySettings {
+                proxy_type: "socks5".into(),
+                host: Some(host.into()),
+                port: Some(1080),
+                ..Default::default()
+            };
+            assert!(
+                apply_proxy_settings(reqwest::Client::builder(), Some(&valid)).is_ok(),
+                "valid host {host:?} should succeed"
+            );
+        }
+
+        // Malformed hosts and unsupported proxy types must return Err.
+        for (kind, host) in [
+            ("http", "http://127.0.0.1"),
+            ("http", "127.0.0.1:7890"),
+            ("http", "user@127.0.0.1"),
+            ("http", "bad host"),
+            ("http", "[::1"),
+            ("http", "::1]"),
+            ("ftp", "127.0.0.1"),
+        ] {
+            let bad = ProxySettings {
+                proxy_type: kind.into(),
+                host: Some(host.into()),
+                port: Some(7890),
+                ..Default::default()
+            };
+            assert!(
+                apply_proxy_settings(reqwest::Client::builder(), Some(&bad)).is_err(),
+                "invalid proxy ({kind}, {host:?}) must fail"
+            );
+        }
+
+        // Real TCP verification: HTTP proxy actually receives CONNECT + Proxy-Authorization.
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            Ok::<String, std::io::Error>(String::from_utf8_lossy(&req).into_owned())
+        });
+
+        let proxy = ProxySettings {
+            proxy_type: "http".into(),
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            username: Some("alice".into()),
+            password: Some("secret".into()),
+        };
+        let client = apply_proxy_settings(reqwest::Client::builder(), Some(&proxy))
+            .map_err(anyhow::Error::msg)?
+            .build()?;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            client
+                .get("https://api.bilibili.com/x/web-interface/nav")
+                .send(),
+        )
+        .await;
+        let captured = tokio::time::timeout(Duration::from_secs(3), server).await???;
+        let lower = captured.to_ascii_lowercase();
+        assert!(
+            lower.contains("connect api.bilibili.com:443"),
+            "{captured:?}"
+        );
+        assert!(lower.contains("proxy-authorization: basic"), "{captured:?}");
         Ok(())
     }
 }

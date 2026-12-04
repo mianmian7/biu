@@ -623,4 +623,12 @@ mod tests {
         assert_eq!(without_trailing_note("Left Behind"), "Left Behind");
         assert!(build_search_queries("Stay feat. Justin Bieber").contains(&"Stay".into()));
     }
+
+    #[test]
+    fn preserves_numeric_and_short_english_song_titles() {
+        assert_eq!(clean_track_title("21 Guns"), "21 Guns");
+        assert_eq!(clean_track_title("7 Rings"), "7 Rings");
+        assert_eq!(clean_track_title("Say Hi"), "Say Hi");
+        assert_eq!(build_search_queries("01. 《晴天》")[0], "晴天");
+    }
 }

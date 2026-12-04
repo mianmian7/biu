@@ -1,4 +1,4 @@
-use crate::bili::{USER_AGENT, allowlist_redirect_policy};
+use crate::bili::{USER_AGENT, allowlist_redirect_policy, apply_proxy_settings};
 use crate::{LyricLine, ProxySettings};
 use anyhow::{Context, Result, bail, ensure};
 use futures::StreamExt;
@@ -251,34 +251,21 @@ fn is_dict_download_url_allowed(url: &Url) -> bool {
 }
 
 fn build_download_client(proxy: Option<&ProxySettings>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .redirect(allowlist_redirect_policy(is_dict_download_url_allowed));
+    let base = || {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(120))
+            .redirect(allowlist_redirect_policy(is_dict_download_url_allowed))
+    };
 
-    if let Some(p) = proxy {
-        let p_type = p.proxy_type.trim().to_ascii_lowercase();
-        if matches!(p_type.as_str(), "http" | "socks4" | "socks5")
-            && let (Some(host), Some(port)) = (p.host.as_deref(), p.port)
-        {
-            let host = host.trim();
-            if !host.is_empty() && port > 0 && url::Host::parse(host).is_ok() {
-                let scheme = match p_type.as_str() {
-                    "http" => "http",
-                    "socks4" => "socks4",
-                    _ => "socks5",
-                };
-                let proxy_url = format!("{scheme}://{host}:{port}");
-                let mut req_proxy = reqwest::Proxy::all(&proxy_url)?;
-                if let Some(user) = p.username.as_deref().filter(|u| !u.is_empty()) {
-                    let pass = p.password.as_deref().unwrap_or("");
-                    req_proxy = req_proxy.basic_auth(user, pass);
-                }
-                builder = builder.proxy(req_proxy);
-            }
+    let builder = match apply_proxy_settings(base(), proxy) {
+        Ok(b) => b,
+        Err(err) => {
+            log::warn!("invalid proxy settings for romaji download ({err}); using direct");
+            base().no_proxy()
         }
-    }
+    };
 
     builder
         .build()
