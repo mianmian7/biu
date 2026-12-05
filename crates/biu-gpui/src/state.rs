@@ -13,7 +13,8 @@ use biu_core::lyrics::{
     CachedLyrics, LyricsClient, ensure_romaji_dict, load_cached_lyrics, lyrics_need_romaji_dict,
     populate_romaji, romaji_dict_path, save_cached_lyrics,
 };
-use biu_core::media_cache::{MediaCache, PreparedAudio};
+use biu_core::media_cache::{MediaCache, PreparedAudio, is_oversized_error};
+use biu_core::range_stream::{RangeUrlRefresh, RemoteRangeSource};
 use biu_core::store::Store;
 use biu_core::updater::{
     UpdateChannel, UpdateCheckResult, UpdateInfo, UpdaterClient, install_and_relaunch,
@@ -324,6 +325,7 @@ pub struct AppState {
     lyrics_request: LyricsRequest,
     pub audio_generation: u64,
     pub active_prepared: Option<PreparedAudio>,
+    active_remote_range: Option<Arc<RemoteRangeSource>>,
     active_resolve_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     active_resolve_abort: Option<tokio::task::AbortHandle>,
     pub current_track_audio_path: Option<PathBuf>,
@@ -394,6 +396,7 @@ impl AppState {
             lyrics_request: LyricsRequest::default(),
             audio_generation: 0,
             active_prepared: None,
+            active_remote_range: None,
             active_resolve_cancel: None,
             active_resolve_abort: None,
             current_track_audio_path: None,
@@ -866,6 +869,9 @@ impl AppState {
         self.services.audio.stop();
         if let Some(prev) = self.active_prepared.take() {
             prev.abort();
+        }
+        if let Some(remote) = self.active_remote_range.take() {
+            remote.abort();
         }
         self.current_track_audio_path = None;
     }
@@ -1469,22 +1475,25 @@ impl AppState {
 
             let _ = this.update(cx, |state, cx| {
                 let Some(autoplay) = state.playback_request.finish(req_id) else {
-                    if let Ok(Ok((_, Some(prep), _, _))) = resolve_res {
-                        prep.abort();
+                    if let Ok(Ok(resolved)) = resolve_res {
+                        resolved.abort();
                     }
                     return;
                 };
                 state.active_resolve_cancel = None;
                 state.active_resolve_abort = None;
                 match resolve_res {
-                    Ok(Ok((source, prepared, file_path, audio_badge))) => {
-                        state.active_prepared = prepared;
-                        state.current_track_audio_path = file_path;
-                        state.current_audio_badge = audio_badge;
+                    Ok(Ok(resolved)) => {
+                        if let AudioSource::RemoteRange(remote) = &resolved.source {
+                            state.active_remote_range = Some(remote.clone());
+                        }
+                        state.active_prepared = resolved.prepared;
+                        state.current_track_audio_path = resolved.file_path;
+                        state.current_audio_badge = resolved.audio_badge;
                         let audio_gen = if autoplay {
-                            state.services.audio.play(source, 0.0)
+                            state.services.audio.play(resolved.source, 0.0)
                         } else {
-                            state.services.audio.play_paused(source, 0.0)
+                            state.services.audio.play_paused(resolved.source, 0.0)
                         };
                         state.audio_generation = audio_gen;
                         if let Some(current) = state.current_track().cloned() {
@@ -2306,61 +2315,113 @@ fn resolved_video_tracks(track: &TrackItem, video: &VideoInfo) -> anyhow::Result
     Ok(tracks)
 }
 
+struct ResolvedAudio {
+    source: AudioSource,
+    prepared: Option<PreparedAudio>,
+    file_path: Option<PathBuf>,
+    audio_badge: Option<String>,
+}
+
+impl ResolvedAudio {
+    fn from_prepared(prepared: PreparedAudio) -> Self {
+        let (source, path) = match &prepared {
+            PreparedAudio::Ready { path, .. } => (AudioSource::File(path.clone()), path),
+            PreparedAudio::Streaming {
+                path,
+                total_bytes,
+                done,
+                aborted,
+                error,
+            } => (
+                AudioSource::StreamingFile {
+                    path: path.clone(),
+                    total_bytes: (*total_bytes > 0).then_some(*total_bytes),
+                    done: done.clone(),
+                    aborted: aborted.clone(),
+                    error: error.clone(),
+                },
+                path,
+            ),
+        };
+        Self {
+            source,
+            file_path: Some(path.clone()),
+            prepared: Some(prepared),
+            audio_badge: None,
+        }
+    }
+
+    fn abort(self) {
+        if let Some(prepared) = self.prepared {
+            prepared.abort();
+        }
+        if let AudioSource::RemoteRange(remote) = self.source {
+            remote.abort();
+        }
+    }
+}
+
 async fn resolve_audio_source(
     services: &Services,
     track: &TrackItem,
     quality: biu_core::AudioQuality,
     report_history: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<(
-    AudioSource,
-    Option<PreparedAudio>,
-    Option<PathBuf>,
-    Option<String>,
-)> {
-    let is_cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
-    if is_cancelled() {
-        anyhow::bail!("playback resolve cancelled");
-    }
+) -> anyhow::Result<ResolvedAudio> {
+    use std::sync::atomic::Ordering;
+
+    anyhow::ensure!(
+        !cancel.load(Ordering::Acquire),
+        "playback resolve cancelled"
+    );
     match &track.source {
         TrackSource::LocalFile { path, .. } => {
             let p = PathBuf::from(path);
-            if !p.exists() {
-                anyhow::bail!("本地文件不存在: {path}");
-            }
-            Ok((AudioSource::File(p.clone()), None, Some(p), None))
+            anyhow::ensure!(p.exists(), "本地文件不存在: {path}");
+            Ok(ResolvedAudio {
+                source: AudioSource::File(p.clone()),
+                file_path: Some(p),
+                prepared: None,
+                audio_badge: None,
+            })
         }
         TrackSource::BiliAudio { sid } => {
-            let info = services.bili.get_audio_playurl(*sid).await?;
-            if is_cancelled() {
-                anyhow::bail!("playback resolve cancelled");
-            }
-            let badge = info
+            let sid = *sid;
+            let info = services.bili.get_audio_playurl(sid).await?;
+            let stream = info
                 .streams
                 .first()
-                .and_then(|s| (s.id == 3 || s.codecs == "flac").then(|| "无损".to_string()));
-            let mut last_err = None;
-            for url in &info.urls {
-                if is_cancelled() {
-                    anyhow::bail!("playback resolve cancelled");
-                }
-                match prepare_stream_from_url(services, url, &cancel).await {
-                    Ok((src, prep, path)) => return Ok((src, prep, path, badge)),
-                    Err(e) => {
-                        if biu_core::media_cache::is_oversized_error(&e) {
-                            return Err(e);
-                        }
-                        last_err = Some(e);
-                    }
-                }
-            }
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到音频直链")))
+                .ok_or_else(|| anyhow::anyhow!("未获取到音频直链"))?;
+            let (id, codecs) = (stream.id, stream.codecs.clone());
+            let bili = services.bili.clone();
+            let refresh: RangeUrlRefresh = Box::new(move || {
+                let (bili, codecs) = (bili.clone(), codecs.clone());
+                Box::pin(async move {
+                    let info = bili.get_audio_playurl(sid).await?;
+                    anyhow::ensure!(
+                        info.streams
+                            .first()
+                            .is_some_and(|s| s.id == id && s.codecs == codecs),
+                        "refreshed audio playurl changed representation"
+                    );
+                    Ok((info.urls, bili.media_client()))
+                })
+            });
+            let mut resolved = prepare_remote_audio(
+                services,
+                &info.urls,
+                should_prefer_range_stream(track.duration_secs, stream.bandwidth),
+                &cancel,
+                refresh,
+            )
+            .await?;
+            resolved.audio_badge =
+                (stream.id == 3 || stream.codecs == "flac").then(|| "无损".into());
+            Ok(resolved)
         }
         TrackSource::BiliVideo { bvid, aid, cid, .. } => {
             let (aid, cid) = (*aid, *cid);
-            if cid == 0 {
-                anyhow::bail!("无法解析视频分 P cid");
-            }
+            anyhow::ensure!(cid != 0, "无法解析视频分 P cid");
             if report_history && aid > 0 {
                 let bili = services.bili.clone();
                 tokio::spawn(async move {
@@ -2368,51 +2429,69 @@ async fn resolve_audio_source(
                 });
             }
             let info = services.bili.get_playurl(bvid, cid, quality).await?;
+            let duration = info
+                .duration_secs
+                .filter(|duration| duration.is_finite() && *duration > 0.0)
+                .unwrap_or(track.duration_secs);
             let mut last_err = None;
             let mut tried = std::collections::HashSet::new();
             for stream in &info.streams {
-                if is_cancelled() {
-                    anyhow::bail!("playback resolve cancelled");
-                }
-                let badge = match stream.id {
-                    30251 => Some("无损".to_string()),
-                    30250 => Some("杜比".to_string()),
-                    _ => None,
-                };
-                for url in &stream.urls {
-                    if is_cancelled() {
-                        anyhow::bail!("playback resolve cancelled");
-                    }
-                    if !tried.insert(url.as_str().to_string()) {
-                        continue;
-                    }
-                    match prepare_stream_from_url(services, url, &cancel).await {
-                        Ok((src, prep, path)) => return Ok((src, prep, path, badge)),
-                        Err(e) => {
-                            let oversized = biu_core::media_cache::is_oversized_error(&e);
-                            last_err = Some(e);
-                            if oversized {
-                                // All backup URLs of this stream point to the same oversized file
-                                // (e.g. a 2-hour Hi-Res FLAC > 1 GiB); fall back to the next stream immediately.
-                                for skipped in &stream.urls {
-                                    tried.insert(skipped.as_str().to_string());
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            for url in &info.urls {
-                if is_cancelled() {
-                    anyhow::bail!("playback resolve cancelled");
-                }
-                if !tried.insert(url.as_str().to_string()) {
+                anyhow::ensure!(
+                    !cancel.load(Ordering::Acquire),
+                    "playback resolve cancelled"
+                );
+                let urls: Vec<_> = stream
+                    .urls
+                    .iter()
+                    .filter(|url| tried.insert(*url))
+                    .cloned()
+                    .collect();
+                if urls.is_empty() {
                     continue;
                 }
-                match prepare_stream_from_url(services, url, &cancel).await {
-                    Ok((src, prep, path)) => return Ok((src, prep, path, None)),
-                    Err(e) => last_err = Some(e),
+                let (bili, bvid) = (services.bili.clone(), bvid.clone());
+                let (id, bandwidth) = (stream.id, stream.bandwidth);
+                let (codecs, mime_type) = (stream.codecs.clone(), stream.mime_type.clone());
+                let refresh: RangeUrlRefresh = Box::new(move || {
+                    let (bili, bvid) = (bili.clone(), bvid.clone());
+                    let (codecs, mime_type) = (codecs.clone(), mime_type.clone());
+                    Box::pin(async move {
+                        let info = bili.get_playurl(&bvid, cid, quality).await?;
+                        let stream = info
+                            .streams
+                            .into_iter()
+                            .find(|s| {
+                                s.id == id
+                                    && s.bandwidth == bandwidth
+                                    && s.codecs == codecs
+                                    && s.mime_type == mime_type
+                            })
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "refreshed playurl is missing the audio representation"
+                                )
+                            })?;
+                        Ok((stream.urls, bili.media_client()))
+                    })
+                });
+                match prepare_remote_audio(
+                    services,
+                    &urls,
+                    should_prefer_range_stream(duration, bandwidth),
+                    &cancel,
+                    refresh,
+                )
+                .await
+                {
+                    Ok(mut resolved) => {
+                        resolved.audio_badge = match id {
+                            30251 => Some("无损".into()),
+                            30250 => Some("杜比".into()),
+                            _ => None,
+                        };
+                        return Ok(resolved);
+                    }
+                    Err(err) => last_err = Some(err),
                 }
             }
             Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到可用音频流")))
@@ -2420,45 +2499,101 @@ async fn resolve_audio_source(
     }
 }
 
-async fn prepare_stream_from_url(
-    services: &Services,
-    url: &url::Url,
-    cancel: &Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<(AudioSource, Option<PreparedAudio>, Option<PathBuf>)> {
-    let bili = services.bili.clone();
-    let prepared = services
-        .media_cache
-        .prepare_audio_file_cancellable(
-            url.clone(),
-            services.bili.media_client(),
-            move |u| bili.is_media_url_allowed(u),
-            Some(cancel.clone()),
-        )
-        .await?;
+fn should_prefer_range_stream(duration_secs: f64, bandwidth_bps: u64) -> bool {
+    const LONG_TRACK_SECS: f64 = 15.0 * 60.0;
+    const LARGE_TRACK_BYTES: f64 = 128.0 * 1024.0 * 1024.0;
+    duration_secs.is_finite()
+        && (duration_secs >= LONG_TRACK_SECS
+            || duration_secs * (bandwidth_bps as f64 / 8.0) > LARGE_TRACK_BYTES)
+}
 
-    match &prepared {
-        PreparedAudio::Ready { path, .. } => {
-            let p = path.clone();
-            Ok((AudioSource::File(p.clone()), Some(prepared), Some(p)))
-        }
-        PreparedAudio::Streaming {
-            path,
-            total_bytes,
-            done,
-            aborted,
-            error,
-        } => {
-            let p = path.clone();
-            let src = AudioSource::StreamingFile {
-                path: p.clone(),
-                total_bytes: (*total_bytes > 0).then_some(*total_bytes),
-                done: done.clone(),
-                aborted: aborted.clone(),
-                error: error.clone(),
-            };
-            Ok((src, Some(prepared), Some(p)))
+async fn lookup_cached_ready(services: &Services, urls: &[url::Url]) -> Option<ResolvedAudio> {
+    for url in urls {
+        if services.bili.is_media_url_allowed(url)
+            && let Some(prepared) = services.media_cache.lookup_ready(url).await
+        {
+            return Some(ResolvedAudio::from_prepared(prepared));
         }
     }
+    None
+}
+
+async fn prepare_remote_audio(
+    services: &Services,
+    urls: &[url::Url],
+    prefer_range: bool,
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+    refresh: RangeUrlRefresh,
+) -> anyhow::Result<ResolvedAudio> {
+    use std::sync::atomic::Ordering;
+
+    anyhow::ensure!(
+        !cancel.load(Ordering::Acquire),
+        "playback resolve cancelled"
+    );
+    if let Some(ready) = lookup_cached_ready(services, urls).await {
+        return Ok(ready);
+    }
+    let probe = |refresh| {
+        let bili = services.bili.clone();
+        async move {
+            let remote = RemoteRangeSource::probe(
+                urls.to_vec(),
+                services.bili.media_client(),
+                services.rt.handle().clone(),
+                move |url| bili.is_media_url_allowed(url),
+                Some(cancel.clone()),
+                Some(refresh),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(ResolvedAudio {
+                source: AudioSource::RemoteRange(remote),
+                prepared: None,
+                file_path: None,
+                audio_badge: None,
+            })
+        }
+    };
+    let refresh = if prefer_range {
+        match probe(refresh).await {
+            Ok(resolved) => return Ok(resolved),
+            Err(err) => log::debug!("HTTP Range probe failed: {err:#}"),
+        }
+        None
+    } else {
+        Some(refresh)
+    };
+    let mut last_err = None;
+    for url in urls {
+        anyhow::ensure!(
+            !cancel.load(Ordering::Acquire),
+            "playback resolve cancelled"
+        );
+        let bili = services.bili.clone();
+        match services
+            .media_cache
+            .prepare_audio_file_cancellable(
+                url.clone(),
+                bili.media_client(),
+                move |url| bili.is_media_url_allowed(url),
+                Some(cancel.clone()),
+            )
+            .await
+        {
+            Ok(prepared) => return Ok(ResolvedAudio::from_prepared(prepared)),
+            Err(err) if is_oversized_error(&err) => {
+                if let Some(refresh) = refresh {
+                    match probe(refresh).await {
+                        Ok(resolved) => return Ok(resolved),
+                        Err(err) => log::debug!("HTTP Range probe failed: {err:#}"),
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到音频直链")))
 }
 
 fn load_search_history(store: &Store) -> Vec<String> {
