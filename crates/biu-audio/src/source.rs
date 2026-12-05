@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use biu_core::range_stream::RemoteRangeSource;
 use symphonia::core::io::MediaSource;
 
 /// Default poll interval while waiting for more bytes of a growing file.
@@ -32,6 +33,9 @@ pub enum AudioSource {
         /// Set by the downloader on a fatal download error.
         error: Arc<Mutex<Option<String>>>,
     },
+    /// On-demand HTTP `Range` random-access stream (used for long/large tracks such as 2-hour+
+    /// concerts and >1 GiB Hi-Res FLAC without downloading the full file to disk).
+    RemoteRange(Arc<RemoteRangeSource>),
     /// In-memory encoded bytes.
     Bytes {
         data: Arc<[u8]>,
@@ -64,6 +68,7 @@ impl AudioSource {
     pub fn hint_extension(&self) -> Option<String> {
         match self {
             Self::File(path) | Self::StreamingFile { path, .. } => ext_of(path),
+            Self::RemoteRange(remote) => remote.hint_extension(),
             Self::Bytes { hint_ext, .. } => hint_ext.clone(),
         }
     }
@@ -72,7 +77,7 @@ impl AudioSource {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::File(path) | Self::StreamingFile { path, .. } => Some(path),
-            Self::Bytes { .. } => None,
+            Self::RemoteRange(_) | Self::Bytes { .. } => None,
         }
     }
 
@@ -86,9 +91,9 @@ impl AudioSource {
         self.open_media_source_cancellable(&[])
     }
 
-    /// Like [`open_media_source`](Self::open_media_source), but a growing file stops waiting
-    /// (open or read) as soon as any flag in `cancel` is set, returning a
-    /// [`is_cancelled`]-style error within about one poll interval.
+    /// Like [`open_media_source`](Self::open_media_source), but a growing or remote range source
+    /// stops waiting as soon as any flag in `cancel` is set, returning a [`is_cancelled`]-style
+    /// error within about one poll interval.
     pub fn open_media_source_cancellable(
         &self,
         cancel: &[Arc<AtomicBool>],
@@ -110,8 +115,57 @@ impl AudioSource {
                 GROWING_IDLE_TIMEOUT,
                 cancel.to_vec(),
             )?),
+            Self::RemoteRange(remote) => Box::new(RemoteRangeMediaSource {
+                remote: remote.clone(),
+                pos: 0,
+                cancel: cancel.to_vec(),
+            }),
             Self::Bytes { data, .. } => Box::new(Cursor::new(data.clone())),
         })
+    }
+}
+
+/// `Read + Seek + MediaSource` adapter over [`RemoteRangeSource`].
+pub struct RemoteRangeMediaSource {
+    remote: Arc<RemoteRangeSource>,
+    pos: u64,
+    cancel: Vec<Arc<AtomicBool>>,
+}
+
+impl Read for RemoteRangeMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.remote.read_at(self.pos, buf, &self.cancel)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for RemoteRangeMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let total = self.remote.total_bytes();
+        let target = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => total as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before start of stream",
+            ));
+        }
+        self.pos = target.min(i128::from(total)) as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for RemoteRangeMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.remote.total_bytes())
     }
 }
 
@@ -380,8 +434,112 @@ impl MediaSource for GrowingFileMediaSource {
 }
 
 #[cfg(test)]
+pub(crate) async fn test_range_source(
+    payload: Vec<u8>,
+    should_respond: impl Fn(usize) -> bool + Send + Sync + 'static,
+) -> (AudioSource, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let payload = Arc::new(payload);
+    let server = tokio::spawn(async move {
+        let should_respond = Arc::new(should_respond);
+        while let Ok((socket, _)) = listener.accept().await {
+            let payload = payload.clone();
+            let should_respond = should_respond.clone();
+            tokio::spawn(async move {
+                let mut request = BufReader::new(socket);
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    if request.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(("range", value)) = line.to_ascii_lowercase().split_once(':') {
+                        let (start, end) = value
+                            .trim()
+                            .strip_prefix("bytes=")
+                            .unwrap()
+                            .split_once('-')
+                            .unwrap();
+                        range = Some((
+                            start.parse::<usize>().unwrap(),
+                            end.parse::<usize>().unwrap(),
+                        ));
+                    }
+                }
+                let (start, end) = range.unwrap();
+                if !should_respond(start) {
+                    use tokio::io::AsyncReadExt;
+                    let _ = request.read_u8().await;
+                    return;
+                }
+                let end = end.min(payload.len() - 1);
+                let body = &payload[start..=end];
+                let headers = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mp4\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    body.len()
+                );
+                let mut sock = request.into_inner();
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let client = biu_core::bili::BiliClient::new(dir.path().join("cookies.json"), None).unwrap();
+    let remote = RemoteRangeSource::probe(
+        vec![url::Url::parse(&format!("http://{addr}/audio.m4s")).unwrap()],
+        client.media_client(),
+        tokio::runtime::Handle::current(),
+        |url| url.host_str() == Some("127.0.0.1"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    (AudioSource::RemoteRange(remote), server)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn remote_range_media_source_seeks_and_reads_across_chunks() {
+        let chunk = biu_core::range_stream::RANGE_CHUNK_SIZE as usize;
+        let data: Vec<u8> = (0..chunk + 1024).map(|i| (i % 251) as u8).collect();
+        let (source, server) = test_range_source(data.clone(), |_| true).await;
+        tokio::task::spawn_blocking(move || {
+            let mut media = source.open_media_source().unwrap();
+            assert!(media.is_seekable());
+            assert_eq!(media.byte_len(), Some(data.len() as u64));
+            assert_eq!(
+                media.seek(SeekFrom::Start(chunk as u64 - 8)).unwrap(),
+                chunk as u64 - 8
+            );
+            let mut bytes = [0; 16];
+            media.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, &data[chunk - 8..chunk + 8]);
+            assert_eq!(
+                media.seek(SeekFrom::End(-8)).unwrap(),
+                data.len() as u64 - 8
+            );
+            assert_eq!(media.read(&mut bytes).unwrap(), 8);
+            assert_eq!(&bytes[..8], &data[data.len() - 8..]);
+            assert_eq!(media.read(&mut bytes).unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
     use std::io::Write;
 
     #[test]

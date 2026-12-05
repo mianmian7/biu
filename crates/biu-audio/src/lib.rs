@@ -2,6 +2,7 @@
 
 pub mod decoder;
 pub mod engine;
+mod fmp4;
 pub mod media_controls;
 pub mod queue;
 pub mod resampler;

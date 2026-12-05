@@ -14,10 +14,11 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
+use crate::fmp4::{SidxIndex, SplicedMediaSource};
 use crate::source::AudioSource;
 
 /// Give up on a stream after this many consecutive undecodable packets.
@@ -72,10 +73,14 @@ pub fn open_decoder(
     opts: &DecoderOptions,
 ) -> Result<Box<dyn Decoder>> {
     let start_secs = sanitize_secs(start_secs);
+    if let Some(dec) = SymphoniaDecoder::open_indexed_or_fallback(source, start_secs, &opts.cancel)
+    {
+        return Ok(Box::new(dec));
+    }
     let sym_err = match SymphoniaDecoder::open_cancellable(source.clone(), opts.cancel.clone()) {
         Ok(mut dec) => {
             if start_secs > 0.0 {
-                dec.seek(start_secs)?;
+                dec.seek_accurate(start_secs)?;
             }
             return Ok(Box::new(dec));
         }
@@ -182,6 +187,7 @@ fn clamp_sample(s: f32) -> f32 {
 pub struct SymphoniaDecoder {
     source: AudioSource,
     cancel: Option<Arc<AtomicBool>>,
+    spliced: bool,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -206,18 +212,84 @@ impl SymphoniaDecoder {
     /// Like [`open`](Self::open); setting `cancel` interrupts blocked streaming reads.
     pub fn open_cancellable(source: AudioSource, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
         let mut dec = Self::open_unprimed(source, cancel)?;
+        dec.prime()?;
+        Ok(dec)
+    }
+
+    fn prime(&mut self) -> Result<()> {
         let mut first = Vec::new();
-        if !dec.decode_raw(&mut first)? {
+        if !self.decode_raw(&mut first)? {
             bail!("stream contains no decodable audio");
         }
-        dec.pending.extend(first);
-        Ok(dec)
+        self.pending.extend(first);
+        Ok(())
+    }
+
+    fn open_indexed_or_fallback(
+        source: &AudioSource,
+        secs: f64,
+        cancel: &Option<Arc<AtomicBool>>,
+    ) -> Option<Self> {
+        let AudioSource::RemoteRange(remote) = source else {
+            return None;
+        };
+        if secs <= 0.0 {
+            return None;
+        }
+        let mut ms = source
+            .open_media_source_cancellable(cancel.as_slice())
+            .ok()?;
+        let index = SidxIndex::parse_from_reader(&mut ms, remote.total_bytes())?;
+        // The ordinary seek path handles EOF. Priming a splice there would consume the last
+        // fragment without producing samples.
+        if secs >= index.total_duration_secs {
+            return None;
+        }
+        let segment = index.find_segment(secs)?;
+        if segment.byte_offset != index.header_bytes.len() as u64 {
+            SidxIndex::validate_fragment(&mut ms, segment.byte_offset)?;
+        }
+        let spliced = Box::new(SplicedMediaSource::new(
+            index.header_bytes,
+            ms,
+            segment.byte_offset,
+        ));
+        let opened = Self::open_from_media_source(source.clone(), cancel.clone(), spliced)
+            .and_then(|mut dec| {
+                dec.spliced = true;
+                dec.duration_secs = Some(index.total_duration_secs);
+                let rate = f64::from(dec.sample_rate());
+                let target_frame = (secs.max(segment.start_secs) * rate).round();
+                anyhow::ensure!(
+                    target_frame < u64::MAX as f64,
+                    "sidx timestamp out of range"
+                );
+                dec.pos_frames = (segment.start_secs * rate).round() as u64;
+                dec.skip_frames = (target_frame as u64).saturating_sub(dec.pos_frames);
+                dec.prime()?;
+                Ok(dec)
+            });
+        match opened {
+            Ok(dec) => Some(dec),
+            Err(err) => {
+                log::debug!("[biu-audio] indexed seek failed ({err:#}); trying container seek");
+                None
+            }
+        }
     }
 
     fn open_unprimed(source: AudioSource, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
         let ms = source
             .open_media_source_cancellable(cancel.as_slice())
             .context("open media source")?;
+        Self::open_from_media_source(source, cancel, ms)
+    }
+
+    fn open_from_media_source(
+        source: AudioSource,
+        cancel: Option<Arc<AtomicBool>>,
+        ms: Box<dyn MediaSource>,
+    ) -> Result<Self> {
         let mss = MediaSourceStream::new(ms, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = source.hint_extension() {
@@ -269,6 +341,7 @@ impl SymphoniaDecoder {
         Ok(Self {
             source,
             cancel,
+            spliced: false,
             format,
             decoder,
             track_id,
@@ -415,32 +488,8 @@ impl SymphoniaDecoder {
         self.skip_frames = target.saturating_sub(self.pos_frames);
         Ok(secs)
     }
-}
 
-impl Decoder for SymphoniaDecoder {
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate.max(1)
-    }
-
-    fn duration_secs(&self) -> Option<f64> {
-        self.duration_secs
-    }
-
-    fn position_secs(&self) -> f64 {
-        let pending_frames = (self.pending.len() / 2) as u64;
-        let frames = (self.pos_frames + self.skip_frames).saturating_sub(pending_frames);
-        frames as f64 / self.sample_rate.max(1) as f64
-    }
-
-    fn decode_next(&mut self, out: &mut Vec<f32>) -> Result<bool> {
-        if !self.pending.is_empty() {
-            out.extend(self.pending.drain(..));
-            return Ok(true);
-        }
-        self.decode_raw(out)
-    }
-
-    fn seek(&mut self, secs: f64) -> Result<f64> {
+    fn seek_accurate(&mut self, secs: f64) -> Result<f64> {
         let mut secs = sanitize_secs(secs);
         if let Some(d) = self.duration_secs {
             secs = secs.min(d);
@@ -474,6 +523,48 @@ impl Decoder for SymphoniaDecoder {
                 self.seek_by_discard(secs)
             }
         }
+    }
+}
+
+impl Decoder for SymphoniaDecoder {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate.max(1)
+    }
+
+    fn duration_secs(&self) -> Option<f64> {
+        self.duration_secs
+    }
+
+    fn position_secs(&self) -> f64 {
+        let pending_frames = (self.pending.len() / 2) as u64;
+        let frames = (self.pos_frames + self.skip_frames).saturating_sub(pending_frames);
+        frames as f64 / self.sample_rate.max(1) as f64
+    }
+
+    fn decode_next(&mut self, out: &mut Vec<f32>) -> Result<bool> {
+        if !self.pending.is_empty() {
+            out.extend(self.pending.drain(..));
+            return Ok(true);
+        }
+        self.decode_raw(out)
+    }
+
+    fn seek(&mut self, secs: f64) -> Result<f64> {
+        if let Some(fresh) =
+            Self::open_indexed_or_fallback(&self.source, sanitize_secs(secs), &self.cancel)
+        {
+            *self = fresh;
+            return Ok(self.position_secs());
+        }
+        if self.spliced {
+            // Timestamps in the spliced demuxer start at the selected fragment.
+            // Reopen the full source before seeking on the original timeline.
+            let mut fresh = Self::open_cancellable(self.source.clone(), self.cancel.clone())?;
+            let actual = fresh.seek_accurate(secs)?;
+            *self = fresh;
+            return Ok(actual);
+        }
+        self.seek_accurate(secs)
     }
 
     fn backend(&self) -> DecoderBackend {
@@ -840,6 +931,173 @@ mod tests {
         let mut out = Vec::new();
         while dec.decode_next(&mut out).unwrap() {}
         out
+    }
+
+    // ffmpeg -f lavfi -i 'aevalsrc=if(lt(t\,1)\,0.125\,0.375):s=8000:d=2'
+    //   -c:a flac -strict experimental -movflags +empty_moov+default_base_moof+global_sidx
+    //   -frag_duration 500000 -f mp4 indexed-flac.m4s
+    const INDEXED_FLAC: &[u8] = include_bytes!("../tests/fixtures/indexed-flac.m4s");
+
+    #[test]
+    fn cached_fragmented_mp4_uses_accurate_container_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cached.m4s");
+        std::fs::write(&path, INDEXED_FLAC).unwrap();
+        let mut dec = SymphoniaDecoder::open(AudioSource::File(path)).unwrap();
+        assert_eq!(dec.seek(1.625).unwrap(), 1.625);
+        assert!(!dec.spliced);
+        let mut pcm = Vec::new();
+        assert!(dec.decode_next(&mut pcm).unwrap());
+        assert!(pcm.iter().all(|sample| (*sample - 0.375).abs() < 0.0001));
+    }
+
+    #[tokio::test]
+    async fn indexed_remote_seek_reports_position_and_decodes_target_samples() {
+        let (source, server) =
+            crate::source::test_range_source(INDEXED_FLAC.to_vec(), |_| true).await;
+        tokio::task::spawn_blocking(move || {
+            let mut dec = SymphoniaDecoder::open_indexed_or_fallback(&source, 1.625, &None)
+                .expect("seek should splice the indexed remote fragment");
+            assert!(dec.spliced);
+            assert_eq!(dec.position_secs(), 1.625);
+            let mut pcm = Vec::new();
+            assert!(dec.decode_next(&mut pcm).unwrap());
+            assert!(pcm.iter().all(|sample| (*sample - 0.375).abs() < 0.0001));
+            assert_eq!(
+                dec.position_secs(),
+                1.625 + (pcm.len() / 2) as f64 / 8_000.0
+            );
+
+            let mut normal = open_decoder(
+                &source,
+                1.625,
+                &DecoderOptions {
+                    disable_ffmpeg: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(normal.position_secs(), 1.625);
+            let mut normal_pcm = Vec::new();
+            assert!(normal.decode_next(&mut normal_pcm).unwrap());
+            assert_eq!(normal_pcm, pcm);
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    // Insert a top-level free box before the third fragment. Sidx can either count the free
+    // box in the previous segment or point inside it, at a deliberately invalid fragment.
+    fn with_gap_before_third_fragment(gap: &[u8], indexed_in_gap: bool) -> Vec<u8> {
+        const THIRD_FRAGMENT_OFFSET: usize = 1538;
+        const SECOND_REF_SIZE: usize = 777;
+        const THIRD_REF_SIZE: usize = 789;
+        let mut fixture = INDEXED_FLAC.to_vec();
+        fixture.splice(
+            THIRD_FRAGMENT_OFFSET..THIRD_FRAGMENT_OFFSET,
+            gap.iter().copied(),
+        );
+        let (field, extra) = if indexed_in_gap {
+            (THIRD_REF_SIZE, gap.len() - 8)
+        } else {
+            (SECOND_REF_SIZE, gap.len())
+        };
+        let update_size = |data: &mut [u8], offset: usize, add: usize| {
+            let bytes = &mut data[offset..offset + 4];
+            let size = u32::from_be_bytes(bytes.try_into().unwrap());
+            bytes.copy_from_slice(&(size + add as u32).to_be_bytes());
+        };
+        update_size(&mut fixture, field, extra);
+        if indexed_in_gap {
+            update_size(&mut fixture, SECOND_REF_SIZE, 8);
+        }
+        fixture
+    }
+
+    #[tokio::test]
+    async fn invalid_spliced_fragment_falls_back_to_container_seek() {
+        // Valid relative traf/tfhd for the index check, but missing the mfhd/trun needed to decode.
+        let false_moof = b"\0\0\0\x20moof\0\0\0\x18traf\0\0\0\x10tfhd\0\x02\0\0\0\0\0\x01";
+        let mut gap = ((false_moof.len() + 16) as u32).to_be_bytes().to_vec();
+        gap.extend_from_slice(b"free");
+        gap.extend_from_slice(false_moof);
+        // On the spliced timeline the rest of the stream is inside this bogus media-data box.
+        gap.extend_from_slice(b"\xff\xff\xff\xf0mdat");
+        let fixture = with_gap_before_third_fragment(&gap, true);
+        let (source, server) = crate::source::test_range_source(fixture, |_| true).await;
+        tokio::task::spawn_blocking(move || {
+            let mut media = source.open_media_source().unwrap();
+            let total = media.byte_len().unwrap();
+            let index = SidxIndex::parse_from_reader(&mut media, total).unwrap();
+            let wrong = index.find_segment(1.25).unwrap().byte_offset;
+            assert_eq!(wrong, 1546);
+            assert!(SidxIndex::validate_fragment(&mut media, wrong).is_some());
+
+            assert!(SymphoniaDecoder::open_indexed_or_fallback(&source, 1.25, &None).is_none());
+            let mut dec = open_decoder(
+                &source,
+                1.25,
+                &DecoderOptions {
+                    disable_ffmpeg: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(dec.position_secs(), 1.25);
+            let mut pcm = Vec::new();
+            assert!(dec.decode_next(&mut pcm).unwrap());
+            assert!(pcm.iter().all(|sample| (*sample - 0.375).abs() < 0.0001));
+        })
+        .await
+        .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn new_seek_preempts_a_stalled_remote_fragment() {
+        use crate::engine::{AudioEngine, EngineConfig, OutputMode, PlaybackState};
+        use biu_core::range_stream::RANGE_CHUNK_SIZE;
+        use std::time::Duration;
+
+        let mut gap = vec![0; RANGE_CHUNK_SIZE as usize];
+        gap[..4].copy_from_slice(&(RANGE_CHUNK_SIZE as u32).to_be_bytes());
+        gap[4..8].copy_from_slice(b"free");
+        let fixture = with_gap_before_third_fragment(&gap, false);
+        let requested = Arc::new(tokio::sync::Notify::new());
+        let notify = requested.clone();
+        let (source, server) = crate::source::test_range_source(fixture, move |start| {
+            if start as u64 == RANGE_CHUNK_SIZE {
+                notify.notify_one();
+                return false;
+            }
+            true
+        })
+        .await;
+        let engine = AudioEngine::with_config(EngineConfig {
+            output: OutputMode::Null,
+            ..Default::default()
+        });
+        let generation = engine.play_paused(source, 1.25);
+        tokio::time::timeout(Duration::from_secs(2), requested.notified())
+            .await
+            .expect("initial seek should request the stalled fragment");
+        engine.seek(0.2);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let snap = engine.snapshot();
+                assert_ne!(snap.state, PlaybackState::Error, "{:?}", snap.error);
+                if snap.state == PlaybackState::Paused && snap.track_generation == generation {
+                    assert_eq!(snap.position_secs, 0.2);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("new target should load while the earlier response is still stalled");
+        engine.stop();
+        server.abort();
     }
 
     #[test]

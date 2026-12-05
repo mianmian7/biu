@@ -996,10 +996,11 @@ impl Control {
         };
         match (&self.worker, self.shared.state()) {
             (Some(_), PlaybackState::Loading | PlaybackState::Playing | PlaybackState::Paused)
-                if self.source.as_ref().is_some_and(|s| s.is_growing()) =>
+                if self.source.as_ref().is_some_and(|source| {
+                    source.is_growing() || matches!(source, AudioSource::RemoteRange(_))
+                }) =>
             {
-                // A growing-file worker may be blocked waiting for bytes at an earlier far-ahead
-                // seek; cancel and restart it so the new target takes effect immediately.
+                // Cancel blocked network-backed reads so the new seek can take effect immediately.
                 self.start_track(secs, self.want_playing);
             }
             (Some(w), PlaybackState::Loading | PlaybackState::Playing | PlaybackState::Paused) => {
@@ -1017,15 +1018,16 @@ impl Control {
     }
 
     /// Make a rate change audible immediately instead of after the buffered ~0.5 s: flush the
-    /// ring and re-decode from the current playing position at the new rate. Growing files are
-    /// skipped (a backwards seek would re-decode from the start); they pick up the new rate as
-    /// the buffer drains.
+    /// ring and re-decode from the current playing position at the new rate. Network-backed
+    /// playback picks up the new rate as the buffer drains to avoid reopening the stream.
     fn apply_rate_now(&mut self) {
         let state = self.shared.state();
         if self.worker.is_none()
             || !matches!(state, PlaybackState::Playing | PlaybackState::Paused)
             || self.decoder_done
-            || self.source.as_ref().is_none_or(|s| s.is_growing())
+            || self.source.as_ref().is_none_or(|source| {
+                source.is_growing() || matches!(source, AudioSource::RemoteRange(_))
+            })
         {
             return;
         }
