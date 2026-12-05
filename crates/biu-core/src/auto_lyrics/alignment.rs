@@ -153,18 +153,6 @@ pub(super) fn consensus_pair_matches(reference: &AudioFeatures, other: &AudioFea
     lags[2].abs() < 0.3 && lags[4] - lags[0] < 0.3 && scores / 5.0 >= 0.8
 }
 
-pub(super) fn consensus_reference(studios: &[AudioFeatures]) -> usize {
-    for (index, reference) in studios.iter().enumerate() {
-        if studios[index + 1..]
-            .iter()
-            .any(|other| consensus_pair_matches(reference, other))
-        {
-            return index;
-        }
-    }
-    0
-}
-
 /// Affine gaps allow pauses in live performances without displacing all subsequent lines.
 pub(super) fn align_lines(
     reference: &AudioFeatures,

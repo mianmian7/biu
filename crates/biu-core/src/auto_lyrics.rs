@@ -9,11 +9,11 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use futures::{StreamExt, stream};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, atomic::Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
+use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, BufReader};
 
 mod alignment;
@@ -24,12 +24,61 @@ pub use alignment::{GlobalOffset, estimate_global_offset};
 pub use features::{AudioFeatures, Fft, SAMPLE_RATE, extract_features};
 pub use titles::{build_search_queries, build_title_candidates, clean_track_title};
 
-use alignment::{align_lines, consensus_reference, verify_score};
+use alignment::{align_lines, consensus_pair_matches, verify_score};
 use features::{FeatureExtractor, has_vocal_onset};
 use titles::{has_word, normalize, strong_match, without_trailing_note};
 
 const DECODE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_AUDIO_SECS: usize = 30 * 60;
+const FEATURE_CACHE_CAPACITY: usize = 12;
+const SEARCH_PROVIDER_TIMEOUT: Duration = Duration::from_millis(4_500);
+const LRCLIB_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+#[derive(Clone, PartialEq, Eq)]
+struct FeatureCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+type FeatureCache = VecDeque<(FeatureCacheKey, Arc<AudioFeatures>)>;
+type Reference = (TrackItem, Arc<AudioFeatures>);
+
+fn feature_cache() -> &'static Mutex<FeatureCache> {
+    static CACHE: OnceLock<Mutex<FeatureCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(FEATURE_CACHE_CAPACITY)))
+}
+
+async fn feature_cache_key(path: &Path) -> Result<FeatureCacheKey> {
+    let meta = tokio::fs::metadata(path).await?;
+    ensure!(meta.is_file(), "audio input is not a file");
+    Ok(FeatureCacheKey {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified()?,
+    })
+}
+
+fn lookup_cached_features(key: &FeatureCacheKey) -> Option<Arc<AudioFeatures>> {
+    let mut guard = feature_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|(k, _)| k == key)?;
+    let entry = guard.remove(pos)?;
+    let features = entry.1.clone();
+    guard.push_front(entry);
+    Some(features)
+}
+
+fn insert_cached_features(key: FeatureCacheKey, features: Arc<AudioFeatures>) {
+    let mut guard = feature_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+        guard.remove(pos);
+    }
+    while guard.len() >= FEATURE_CACHE_CAPACITY {
+        guard.pop_back();
+    }
+    guard.push_front((key, features));
+}
+
 pub const VERIFY_MIN_SINGLE: f64 = 0.5;
 pub const VERIFY_MIN_AMBIGUOUS: f64 = 0.72;
 pub const AMBIGUOUS_TIE_MARGIN: f64 = 0.05;
@@ -113,10 +162,9 @@ pub async fn run_auto_lyrics(
         .await
         .context("ffmpeg unavailable for automatic lyrics")?;
     let (target, candidates) = tokio::try_join!(
-        decode_audio_features(&ffmpeg, audio_path),
+        decode_audio_features_cached(&ffmpeg, audio_path),
         search_candidates(client.lyrics, title, artist)
     )?;
-    let target = Arc::new(target);
     let mut ranked = candidates
         .into_iter()
         .filter_map(|candidate| {
@@ -152,15 +200,15 @@ pub async fn run_auto_lyrics(
         else {
             continue;
         };
-        let sources = client
-            .references(&candidate, &ffmpeg, first)
+        let source = client
+            .reference_for_candidate(&candidate, &ffmpeg, first)
             .await
             .unwrap_or_else(|err| {
                 log::debug!("reference search failed: {err}");
-                Vec::new()
+                None
             });
 
-        if sources.is_empty() {
+        let Some(source) = source else {
             if index == 0
                 && !ambiguous
                 && !is_live(title)
@@ -177,11 +225,11 @@ pub async fn run_auto_lyrics(
                 });
             }
             continue;
-        }
+        };
 
         let target = target.clone();
         let (score, aligned) = tokio::task::spawn_blocking(move || {
-            align_candidate(sources, &target, candidate, lyrics)
+            align_candidate(source, &target, candidate, lyrics)
         })
         .await?;
         matches.push((score, aligned));
@@ -203,12 +251,7 @@ pub async fn run_auto_lyrics(
 }
 
 impl AutoLyrics<'_> {
-    async fn references(
-        &self,
-        candidate: &LyricsCandidate,
-        ffmpeg: &Path,
-        first_line: f64,
-    ) -> Result<Vec<(TrackItem, AudioFeatures)>> {
+    async fn search_reference_tracks(&self, candidate: &LyricsCandidate) -> Result<Vec<TrackItem>> {
         let title = without_trailing_note(&candidate.title);
         let first_artist = candidate.artist.split(" / ").next().unwrap_or_default();
         let search = self
@@ -234,28 +277,63 @@ impl AutoLyrics<'_> {
                 .then_with(|| a.id.cmp(&b.id))
         });
         tracks.dedup_by(|a, b| a.id == b.id);
-        let results = stream::iter(tracks.into_iter().take(3).map(|track| async move {
-            let path = self.reference_path(&track).await?;
-            let features = decode_audio_features(ffmpeg, &path).await?;
-            ensure!(
-                has_vocal_onset(&features, first_line),
-                "reference vocal onset mismatch"
-            );
-            Ok::<_, anyhow::Error>((track, features))
-        }))
-        .buffered(2)
-        .collect::<Vec<_>>()
-        .await;
-        Ok(results
-            .into_iter()
-            .filter_map(|result| {
-                result
-                    .map_err(|err| {
-                        log::debug!("audio reference failed: {err}");
-                    })
-                    .ok()
-            })
-            .collect())
+        tracks.truncate(3);
+        Ok(tracks)
+    }
+
+    async fn reference_for_candidate(
+        &self,
+        candidate: &LyricsCandidate,
+        ffmpeg: &Path,
+        first_line: f64,
+    ) -> Result<Option<Reference>> {
+        let load = |track: TrackItem| async move {
+            let result = async {
+                let path = self.reference_path(&track).await?;
+                let features = decode_audio_features_cached(ffmpeg, &path).await?;
+                ensure!(
+                    has_vocal_onset(&features, first_line),
+                    "reference vocal onset mismatch"
+                );
+                Ok::<_, anyhow::Error>((track, features))
+            }
+            .await;
+            result
+                .map_err(|err| log::debug!("audio reference failed: {err}"))
+                .ok()
+        };
+        let mut tracks = self.search_reference_tracks(candidate).await?.into_iter();
+        let mut sources = stream::iter(tracks.by_ref().take(2).map(load))
+            .buffered(2)
+            .filter_map(std::future::ready)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter();
+        let first = sources.next();
+        let second = sources.next();
+        // The exhaustive search picks the earliest reference with an agreeing
+        // later track. Once the first two agree, a third cannot change that pick.
+        if let (Some(first), Some(second)) = (&first, &second)
+            && references_agree(first, second).await?
+        {
+            return Ok(Some(first.clone()));
+        }
+        if let Some(track) = tracks.next()
+            && let Some(third) = load(track).await
+        {
+            if let Some(first) = &first
+                && references_agree(first, &third).await?
+            {
+                return Ok(Some(first.clone()));
+            }
+            if let Some(second) = second
+                && references_agree(&second, &third).await?
+            {
+                return Ok(Some(second));
+            }
+            return Ok(first.or(Some(third)));
+        }
+        Ok(first)
     }
 
     async fn reference_path(&self, track: &TrackItem) -> Result<PathBuf> {
@@ -324,24 +402,28 @@ async fn search_candidates(
     if !artist.trim().is_empty() {
         queries.insert(0, format!("{} {}", queries[0], artist.trim()));
     }
+    queries.truncate(4);
     let netease_futs: Vec<_> = queries
         .iter()
-        .map(|query| client.search_netease(query, 10))
+        .map(|query| {
+            tokio::time::timeout(SEARCH_PROVIDER_TIMEOUT, client.search_netease(query, 10))
+        })
         .collect();
     let qq_futs: Vec<_> = queries
         .iter()
         .take(3)
-        .map(|query| client.search_qq(query, 10))
+        .map(|query| tokio::time::timeout(SEARCH_PROVIDER_TIMEOUT, client.search_qq(query, 10)))
         .collect();
-    let netease = stream::iter(netease_futs).buffered(3).collect::<Vec<_>>();
+    let netease = stream::iter(netease_futs).buffered(4).collect::<Vec<_>>();
     let qq = stream::iter(qq_futs).buffered(3).collect::<Vec<_>>();
-    let (ne_results, qq_results, lrclib) =
-        tokio::join!(netease, qq, client.search_lrclib(&queries[0]));
+    let lrclib = tokio::time::timeout(LRCLIB_TIMEOUT, client.search_lrclib(&queries[0]));
+    let (ne_results, qq_results, lrclib) = tokio::join!(netease, qq, lrclib);
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for candidate in ne_results
         .into_iter()
         .chain(qq_results)
+        .filter_map(Result::ok)
         .filter_map(Result::ok)
         .flatten()
     {
@@ -357,7 +439,7 @@ async fn search_candidates(
         }
     }
     match lrclib {
-        Ok(results) => {
+        Ok(Ok(results)) => {
             for candidate in results {
                 let key = (candidate.provider, candidate.id.to_string());
                 if seen.insert(key) {
@@ -365,8 +447,10 @@ async fn search_candidates(
                 }
             }
         }
-        Err(err) if candidates.is_empty() => return Err(err),
-        Err(err) => log::debug!("LRCLIB search failed: {err}"),
+        Ok(Err(err)) if candidates.is_empty() => return Err(err),
+        Ok(Err(err)) => log::debug!("LRCLIB search failed: {err}"),
+        Err(err) if candidates.is_empty() => return Err(err).context("LRCLIB search timed out"),
+        Err(_) => log::debug!("LRCLIB search timed out"),
     }
     Ok(candidates)
 }
@@ -572,23 +656,25 @@ fn same_lyrics(a: &LyricsData, b: &LyricsData) -> bool {
     total > 0 && a.intersection(&b).count() * 5 >= total * 4
 }
 
+async fn references_agree(first: &Reference, second: &Reference) -> Result<bool> {
+    let (a, b) = (first.1.clone(), second.1.clone());
+    Ok(tokio::task::spawn_blocking(move || consensus_pair_matches(&a, &b)).await?)
+}
+
 fn align_candidate(
-    references: Vec<(TrackItem, AudioFeatures)>,
+    (track, reference): Reference,
     target: &AudioFeatures,
     candidate: LyricsCandidate,
     mut lyrics: LyricsData,
 ) -> (f64, AutoLyricsResult) {
-    let (tracks, features): (Vec<_>, Vec<_>) = references.into_iter().unzip();
-    let index = consensus_reference(&features);
-    let reference = &features[index];
     let times = lyrics
         .lines
         .iter()
         .map(|line| line.start_secs)
         .collect::<Vec<_>>();
     let anchors = [times[0], times[times.len() / 3], times[times.len() * 2 / 3]];
-    let coarse = estimate_global_offset(reference, target, None, &anchors);
-    let lines = align_lines(reference, target, &times, coarse);
+    let coarse = estimate_global_offset(&reference, target, None, &anchors);
+    let lines = align_lines(&reference, target, &times, coarse);
     let score = if coarse.confidence >= 0.1 {
         verify_score(&lines)
     } else {
@@ -614,7 +700,7 @@ fn align_candidate(
         AutoLyricsResult {
             lyrics,
             candidate,
-            reference: Some(tracks[index].clone()),
+            reference: Some(track),
             offset_secs: coarse.offset_secs,
             confidence: score,
         },
@@ -659,6 +745,23 @@ pub fn format_lrc(lines: &[LyricLine], text: impl Fn(&LyricLine) -> Option<&str>
         }
     }
     output
+}
+
+async fn decode_audio_features_cached(ffmpeg: &Path, path: &Path) -> Result<Arc<AudioFeatures>> {
+    let key = feature_cache_key(path).await.ok();
+    if let Some(features) = key.as_ref().and_then(lookup_cached_features) {
+        return Ok(features);
+    }
+    let features = Arc::new(decode_audio_features(ffmpeg, path).await?);
+    if let Some(key) = key
+        && feature_cache_key(path)
+            .await
+            .as_ref()
+            .is_ok_and(|after| after == &key)
+    {
+        insert_cached_features(key, features.clone());
+    }
+    Ok(features)
 }
 
 /// Decode to 16 kHz, mono, signed 16-bit PCM and extract features with bounded buffering.
@@ -834,6 +937,101 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].text, "A B");
         assert_eq!(parsed[1].text, "C D");
+    }
+
+    #[test]
+    #[ignore = "four-minute synthetic audio benchmark"]
+    fn benchmarks_four_minute_live_alignment() {
+        use std::time::Instant;
+        // 240s synthetic harmonic track with varied chord progressions so chroma is non-repetitive.
+        let total_secs = 240usize;
+        let sample_rate = SAMPLE_RATE as usize;
+        let mut reference_pcm = Vec::with_capacity(total_secs * sample_rate);
+        for sec in 0..total_secs {
+            // Deterministic pseudo-random chord sequence (triad) changing every second.
+            let h = ((sec as u64).wrapping_mul(2654435761) >> 16) as usize;
+            let root = h % 12;
+            let third = (root + if (h >> 4) & 1 == 0 { 4 } else { 3 }) % 12;
+            let fifth = (root + 7) % 12;
+            let freqs = [
+                220.0 * 2_f32.powf(root as f32 / 12.0),
+                220.0 * 2_f32.powf(third as f32 / 12.0),
+                220.0 * 2_f32.powf(fifth as f32 / 12.0),
+            ];
+            let amp = if sec % 3 == 0 { 0.3 } else { 0.22 };
+            for i in 0..sample_rate {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let s = ((std::f32::consts::TAU * freqs[0] * t).sin()
+                    + (std::f32::consts::TAU * freqs[1] * t).sin()
+                    + (std::f32::consts::TAU * freqs[2] * t).sin())
+                    * amp;
+                reference_pcm.push(s);
+            }
+        }
+        // Build a Live recording: 8.5s intro silence, first 120s of song, 12.0s MC pause, remaining 120s, 4s outro.
+        let intro_secs = 8.5;
+        let pause_at = 120usize;
+        let pause_secs = 12.0;
+        let mut target_pcm = vec![0.0; (intro_secs * SAMPLE_RATE as f64) as usize];
+        target_pcm.extend_from_slice(&reference_pcm[..pause_at * sample_rate]);
+        target_pcm.extend(std::iter::repeat_n(
+            0.0,
+            (pause_secs * SAMPLE_RATE as f64) as usize,
+        ));
+        target_pcm.extend_from_slice(&reference_pcm[pause_at * sample_rate..]);
+        target_pcm.extend(std::iter::repeat_n(0.0, 4 * sample_rate));
+
+        let t0 = Instant::now();
+        let reference = extract_features(&reference_pcm);
+        let t_ref_feat = t0.elapsed();
+
+        let t1 = Instant::now();
+        let target = extract_features(&target_pcm);
+        let t_tgt_feat = t1.elapsed();
+
+        let times: Vec<f64> = (1..48).map(|i| i as f64 * 5.0).collect();
+        let anchors = [times[0], times[times.len() / 3], times[times.len() * 2 / 3]];
+
+        let t2 = Instant::now();
+        let coarse = estimate_global_offset(&reference, &target, None, &anchors);
+        let t_coarse = t2.elapsed();
+
+        let t3 = Instant::now();
+        let aligned = align_lines(&reference, &target, &times, coarse);
+        let t_dtw = t3.elapsed();
+
+        let t4 = Instant::now();
+        let studio = extract_features(&reference_pcm[..60 * sample_rate]);
+        assert!(consensus_pair_matches(&studio, &studio));
+        let t_consensus = t4.elapsed();
+
+        let score = verify_score(&aligned);
+        eprintln!(
+            "[BENCH 240s Live] ref_feat={:?}, tgt_feat={:?}, coarse={:?}, dtw={:?}, consensus(60s)={:?}, total_align={:?}, score={:.3}",
+            t_ref_feat,
+            t_tgt_feat,
+            t_coarse,
+            t_dtw,
+            t_consensus,
+            t_ref_feat + t_tgt_feat + t_coarse + t_dtw,
+            score
+        );
+
+        // Verify accuracy before and after MC pause
+        assert!((coarse.offset_secs - intro_secs).abs() < 0.25, "{coarse:?}");
+        // Line at t=30s -> should be at ~38.5s
+        let pre_pause = aligned[5]; // times[5] = 30.0
+        assert!(
+            (pre_pause.time - (30.0 + intro_secs)).abs() < 0.2,
+            "pre-pause mismatch: {pre_pause:?}"
+        );
+        // Line at t=180s -> should be at ~180 + 8.5 + 12.0 = 200.5s
+        let post_pause = aligned[35]; // times[35] = 180.0
+        assert!(
+            (post_pause.time - (180.0 + intro_secs + pause_secs)).abs() < 0.25,
+            "post-pause mismatch: {post_pause:?}"
+        );
+        assert!(score > 0.85, "verify score too low: {score}");
     }
 
     #[tokio::test]
