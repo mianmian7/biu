@@ -462,6 +462,14 @@ impl PagesHost {
                 p,
                 |s, v| s.show_top_lyrics_translation = v,
             ))
+            .child(toggle(
+                entity,
+                "后台声纹对齐",
+                "音频可用时，自动为缺失或可能不同步的歌词尝试声纹对齐",
+                s.auto_voiceprint_align,
+                p,
+                |s, v| s.auto_voiceprint_align = v,
+            ))
             .child(font_size(
                 entity,
                 "全屏歌词字号",

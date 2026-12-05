@@ -118,6 +118,8 @@ pub struct AppSettings {
     pub report_play_history: bool,
     pub local_music_dirs: Vec<String>,
     pub lyrics_font_size: u32,
+    #[serde(default)]
+    pub auto_voiceprint_align: bool,
     pub show_top_lyrics: bool,
     pub show_top_lyrics_translation: bool,
     pub show_desktop_lyrics: bool,
@@ -162,6 +164,7 @@ impl Default for AppSettings {
             report_play_history: true,
             local_music_dirs: Vec::new(),
             lyrics_font_size: 20,
+            auto_voiceprint_align: false,
             show_top_lyrics: true,
             show_top_lyrics_translation: true,
             show_desktop_lyrics: false,
@@ -278,6 +281,7 @@ impl<'de> Deserialize<'de> for AppSettings {
         fields.read("reportPlayHistory", &mut settings.report_play_history);
         fields.read("localMusicDirs", &mut settings.local_music_dirs);
         fields.read_unsigned("lyricsFontSize", &mut settings.lyrics_font_size);
+        fields.read("autoVoiceprintAlign", &mut settings.auto_voiceprint_align);
         fields.read("showTopLyrics", &mut settings.show_top_lyrics);
         fields.read(
             "showTopLyricsTranslation",
@@ -636,5 +640,35 @@ pub struct DownloadTask {
 impl DownloadTask {
     pub fn progress(&self) -> f64 {
         f64::from(self.download_progress.min(100)) / 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_voiceprint_alignment_is_opt_in_and_round_trips() {
+        assert!(!AppSettings::default().auto_voiceprint_align);
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({
+            "lyricsFontSize": 24,
+            "futureSetting": "preserved"
+        }))
+        .unwrap();
+        assert!(!legacy.auto_voiceprint_align);
+        assert_eq!(legacy.lyrics_font_size, 24);
+        assert_eq!(legacy.extra["futureSetting"], "preserved");
+
+        for auto_voiceprint_align in [false, true] {
+            let settings = AppSettings {
+                auto_voiceprint_align,
+                ..legacy.clone()
+            };
+            let serialized = serde_json::to_value(settings).unwrap();
+            assert_eq!(serialized["autoVoiceprintAlign"], auto_voiceprint_align);
+            let parsed: AppSettings = serde_json::from_value(serialized).unwrap();
+            assert_eq!(parsed.auto_voiceprint_align, auto_voiceprint_align);
+            assert!(!parsed.extra.contains_key("autoVoiceprintAlign"));
+        }
     }
 }

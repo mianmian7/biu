@@ -99,7 +99,7 @@ impl ModalsHost {
                         p,
                         AppState::rematch_lyrics,
                     ))
-                    .when(!state.auto_lyrics_running, |bar| {
+                    .when(!state.auto_lyrics_running(), |bar| {
                         bar.child(state_button(
                             &self.state,
                             "auto-lyrics",
@@ -108,7 +108,7 @@ impl ModalsHost {
                             AppState::trigger_auto_lyrics,
                         ))
                     })
-                    .when(state.auto_lyrics_running, |bar| {
+                    .when(state.auto_lyrics_running(), |bar| {
                         bar.child(
                             div()
                                 .text_xs()

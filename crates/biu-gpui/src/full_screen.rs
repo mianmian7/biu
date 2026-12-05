@@ -181,7 +181,7 @@ impl FullScreenPlayer {
         let s = self.state.read(cx);
         let lines = s.lyrics.lines.clone();
         let loading = s.lyrics_loading;
-        let auto_running = s.auto_lyrics_running;
+        let auto_running = s.auto_lyrics_running();
         let font = s.settings.lyrics_font_size.clamp(14, 40) as f32;
         let offset = s.lyrics_offset_secs;
         let pos = (s.snapshot.position_secs - offset).max(0.0);
@@ -448,7 +448,7 @@ impl Render for FullScreenPlayer {
         let mode = s.queue.mode();
         let queue_len = s.queue.len();
         let spectrum = s.spectrum;
-        let auto_running = s.auto_lyrics_running;
+        let auto_running = s.auto_lyrics_running();
         let lyrics_open = s.windows.desktop_lyrics.is_some();
         let lyrics_offset = s.lyrics_offset_secs;
         let has_lyrics = !s.lyrics.lines.is_empty();

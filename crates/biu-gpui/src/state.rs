@@ -4,7 +4,7 @@ use biu_audio::{
     AudioEngine, AudioEvent, AudioSource, MediaControlAction, MediaControlsBridge,
     MediaControlsConfig, PlayQueue, PlaybackSnapshot, PlaybackState, SPECTRUM_BARS,
 };
-use biu_core::auto_lyrics::{AutoLyrics, format_lrc, run_auto_lyrics};
+use biu_core::auto_lyrics::{AutoLyrics, format_lrc, run_auto_lyrics, should_auto_align};
 use biu_core::bili::BiliClient;
 use biu_core::download::{DownloadFormat, DownloadManager};
 use biu_core::image_cache::{ImageCache, ThumbSize};
@@ -136,34 +136,64 @@ struct LyricsRequestToken {
     lyrics_id: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoAlignMode {
+    Manual,
+    Background,
+}
+
+#[derive(Default)]
+struct AutoAlignMatch {
+    matched_duration: Option<f64>,
+    match_score: Option<i32>,
+}
+
+#[derive(Default)]
+struct LoadedLyrics {
+    data: LyricsData,
+    saved_offset: f64,
+    fresh: bool,
+    is_manual: bool,
+    auto_align_match: Option<AutoAlignMatch>,
+}
+
 #[derive(Default)]
 struct LyricsRequest {
     id: u64,
+    active: Option<LyricsRequestToken>,
     abort: Option<tokio::task::AbortHandle>,
-    active_auto_align: Option<u64>,
+    auto_align: Option<AutoAlignMode>,
+    pending_background: Option<AutoAlignMatch>,
 }
 
 impl LyricsRequest {
     fn begin(&mut self, playback_id: u64) -> LyricsRequestToken {
-        if let Some(handle) = self.abort.take() {
-            handle.abort();
-        }
-        self.active_auto_align = None;
-        self.id = self.id.wrapping_add(1);
-        LyricsRequestToken {
+        self.cancel();
+        let token = LyricsRequestToken {
             playback_id,
             lyrics_id: self.id,
-        }
-    }
-
-    fn begin_auto_align(&mut self, playback_id: u64) -> LyricsRequestToken {
-        let token = self.begin(playback_id);
-        self.active_auto_align = Some(token.lyrics_id);
+        };
+        self.active = Some(token);
         token
     }
 
+    fn begin_auto_align(
+        &mut self,
+        playback_id: u64,
+        mode: AutoAlignMode,
+    ) -> Option<LyricsRequestToken> {
+        match mode {
+            AutoAlignMode::Background if self.active.is_some() => return None,
+            AutoAlignMode::Manual if self.auto_align == Some(mode) => return None,
+            _ => {}
+        }
+        let token = self.begin(playback_id);
+        self.auto_align = Some(mode);
+        Some(token)
+    }
+
     fn set_abort(&mut self, token: LyricsRequestToken, handle: tokio::task::AbortHandle) {
-        if self.id == token.lyrics_id {
+        if self.active == Some(token) {
             self.abort = Some(handle);
         } else {
             handle.abort();
@@ -174,24 +204,21 @@ impl LyricsRequest {
         if let Some(handle) = self.abort.take() {
             handle.abort();
         }
-        self.active_auto_align = None;
+        self.active = None;
+        self.auto_align = None;
+        self.pending_background = None;
         self.id = self.id.wrapping_add(1);
     }
 
     fn finish(&mut self, token: LyricsRequestToken, current_playback_id: u64) -> bool {
-        if current_playback_id == token.playback_id && self.id == token.lyrics_id {
+        if current_playback_id == token.playback_id && self.active == Some(token) {
+            self.active = None;
             self.abort = None;
-            if self.active_auto_align == Some(token.lyrics_id) {
-                self.active_auto_align = None;
-            }
+            self.auto_align = None;
             true
         } else {
             false
         }
-    }
-
-    fn is_auto_align_running(&self) -> bool {
-        self.active_auto_align.is_some()
     }
 }
 
@@ -317,7 +344,6 @@ pub struct AppState {
     pub lyrics: LyricsData,
     pub lyrics_offset_secs: f64,
     pub lyrics_loading: bool,
-    pub auto_lyrics_running: bool,
     pub current_video_pages: Vec<MediaPage>,
     pub current_audio_badge: Option<String>,
     pub current_track_liked: bool,
@@ -388,7 +414,6 @@ impl AppState {
             lyrics: LyricsData::default(),
             lyrics_offset_secs: 0.0,
             lyrics_loading: false,
-            auto_lyrics_running: false,
             current_video_pages: Vec::new(),
             current_audio_badge: None,
             current_track_liked: false,
@@ -577,6 +602,7 @@ impl AppState {
     pub fn update_settings(&mut self, f: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
         let prev_proxy = self.settings.proxy_settings.clone();
         let prev_ffmpeg = self.settings.ffmpeg_path.clone();
+        let prev_auto_align = self.settings.auto_voiceprint_align;
         f(&mut self.settings);
         let _ = self.services.store.save_app_settings(&self.settings);
         if self.settings.proxy_settings != prev_proxy {
@@ -590,6 +616,13 @@ impl AppState {
             self.services
                 .audio
                 .set_ffmpeg_path((!p.is_empty()).then(|| PathBuf::from(p)));
+        }
+        if self.settings.auto_voiceprint_align != prev_auto_align {
+            if self.settings.auto_voiceprint_align {
+                self.maybe_trigger_auto_voiceprint_align(cx);
+            } else if self.lyrics_request.auto_align == Some(AutoAlignMode::Background) {
+                self.lyrics_request.cancel();
+            }
         }
         self.notify_ui(cx);
     }
@@ -854,7 +887,6 @@ impl AppState {
     fn stop_playback(&mut self) {
         self.playback_request.invalidate();
         self.lyrics_request.cancel();
-        self.auto_lyrics_running = false;
         self.stop_audio();
         self.refresh_playback_snapshot();
         self.lyrics_loading = false;
@@ -1120,7 +1152,6 @@ impl AppState {
         // in UI state or on disk.
         self.lyrics_request.cancel();
         self.lyrics_loading = false;
-        self.auto_lyrics_running = false;
         if let Some(track) = self.current_track()
             && !self.lyrics.lines.is_empty()
         {
@@ -1357,7 +1388,6 @@ impl AppState {
     pub fn start_playback_for_track(&mut self, track: TrackItem, cx: &mut Context<Self>) {
         self.stop_audio();
         self.lyrics_request.cancel();
-        self.auto_lyrics_running = false;
         let req_id = self.playback_request.begin();
         self.refresh_playback_snapshot();
         self.last_reported_heartbeat_track = None;
@@ -1499,6 +1529,7 @@ impl AppState {
                         if let Some(current) = state.current_track().cloned() {
                             state.update_os_media_metadata(&current);
                         }
+                        state.maybe_trigger_auto_voiceprint_align(cx);
                     }
                     Ok(Err(err)) => {
                         if !cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -1544,7 +1575,6 @@ impl AppState {
             .then_some(self.snapshot.duration_secs)
             .or_else(|| (track.duration_secs > 0.0).then_some(track.duration_secs));
         let token = self.lyrics_request.begin(req_id);
-        self.auto_lyrics_running = false;
         let handle = services.rt.spawn({
             let services = services.clone();
             let primary_key = primary_key.clone();
@@ -1559,17 +1589,19 @@ impl AppState {
                                 .get("manual")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            let saved_offset_secs = (cached.offset / 1000.0).clamp(-30.0, 30.0);
+                            let protected = is_protected_cached_lyrics(&cached);
+                            let saved_offset = (cached.offset / 1000.0).clamp(-30.0, 30.0);
                             let mut raw = cached;
                             raw.offset = 0.0;
                             let data = raw.data();
                             if !data.lines.is_empty() {
-                                return Ok::<(LyricsData, f64, bool, bool), anyhow::Error>((
+                                return LoadedLyrics {
                                     data,
-                                    saved_offset_secs,
-                                    false,
+                                    saved_offset,
                                     is_manual,
-                                ));
+                                    auto_align_match: (!protected).then(AutoAlignMatch::default),
+                                    ..LoadedLyrics::default()
+                                };
                             }
                         }
                     }
@@ -1583,9 +1615,25 @@ impl AppState {
                 )
                 .await
                 {
-                    return Ok((matched.lyrics, 0.0, true, false));
+                    let allow_background = !force_rematch
+                        && !is_protected_lyrics_source(matched.lyrics.source.as_deref());
+                    return LoadedLyrics {
+                        data: matched.lyrics,
+                        fresh: true,
+                        auto_align_match: allow_background.then(|| AutoAlignMatch {
+                            matched_duration: matched
+                                .matched_candidate
+                                .and_then(|c| c.duration_secs),
+                            match_score: Some(matched.score),
+                        }),
+                        ..LoadedLyrics::default()
+                    };
                 }
-                Ok((LyricsData::default(), 0.0, true, false))
+                LoadedLyrics {
+                    fresh: true,
+                    auto_align_match: (!force_rematch).then(AutoAlignMatch::default),
+                    ..LoadedLyrics::default()
+                }
             }
         });
         self.lyrics_request.set_abort(token, handle.abort_handle());
@@ -1602,7 +1650,14 @@ impl AppState {
                     matches_current,
                 ) {
                     state.lyrics_loading = false;
-                    if let Ok(Ok((data, saved_offset, fresh, is_manual))) = res {
+                    if let Ok(LoadedLyrics {
+                        data,
+                        saved_offset,
+                        fresh,
+                        is_manual,
+                        auto_align_match,
+                    }) = res
+                    {
                         let found = !data.lines.is_empty();
                         if fresh && found {
                             let cached = lyrics_data_to_cached(&data, 0.0, false);
@@ -1622,6 +1677,8 @@ impl AppState {
                             is_manual,
                             cx,
                         );
+                        state.lyrics_request.pending_background = auto_align_match;
+                        state.maybe_trigger_auto_voiceprint_align(cx);
                         if force_rematch && fresh {
                             if found {
                                 state.show_toast(
@@ -1671,7 +1728,6 @@ impl AppState {
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
         let token = self.lyrics_request.begin(self.playback_request.id);
-        self.auto_lyrics_running = false;
         self.lyrics_loading = true;
         self.show_toast("正在获取 B 站 CC 字幕…", false, cx);
         cx.notify();
@@ -1742,7 +1798,6 @@ impl AppState {
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
         let token = self.lyrics_request.begin(self.playback_request.id);
-        self.auto_lyrics_running = false;
         self.lyrics_loading = true;
         cx.notify();
 
@@ -1798,11 +1853,15 @@ impl AppState {
         .detach();
     }
 
+    pub fn auto_lyrics_running(&self) -> bool {
+        self.lyrics_request.auto_align == Some(AutoAlignMode::Manual)
+    }
+
     pub fn trigger_auto_lyrics(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
-        if self.auto_lyrics_running {
+        if self.auto_lyrics_running() {
             return;
         }
         let wait_target = match self.audio_path_or_stream() {
@@ -1812,20 +1871,76 @@ impl AppState {
                 return;
             }
         };
-        let token = self
+        let effective_title = lyrics_alignment_title(&track);
+        self.start_auto_lyrics(
+            track,
+            effective_title,
+            wait_target,
+            AutoAlignMode::Manual,
+            cx,
+        );
+    }
+
+    fn maybe_trigger_auto_voiceprint_align(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_voiceprint_align || self.active_remote_range.is_some() {
+            return;
+        }
+        let Some(match_info) = &self.lyrics_request.pending_background else {
+            return;
+        };
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        let Ok(wait_target) = self.audio_path_or_stream() else {
+            return;
+        };
+        let actual_duration = (self.snapshot.duration_secs > 0.0)
+            .then_some(self.snapshot.duration_secs)
+            .or_else(|| (track.duration_secs > 0.0).then_some(track.duration_secs));
+        let effective_title = lyrics_alignment_title(&track);
+        if actual_duration.is_some_and(|seconds| seconds > 15.0 * 60.0)
+            || !should_auto_align(
+                &effective_title,
+                !self.lyrics.lines.is_empty(),
+                match_info.matched_duration,
+                actual_duration,
+                match_info.match_score,
+            )
+        {
+            return;
+        }
+
+        self.start_auto_lyrics(
+            track,
+            effective_title,
+            wait_target,
+            AutoAlignMode::Background,
+            cx,
+        );
+    }
+
+    fn start_auto_lyrics(
+        &mut self,
+        track: TrackItem,
+        effective_title: String,
+        wait_target: AudioPathTarget,
+        mode: AutoAlignMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(token) = self
             .lyrics_request
-            .begin_auto_align(self.playback_request.id);
-        self.auto_lyrics_running = true;
-        self.lyrics_loading = false;
-        self.show_toast("正在执行声纹自动对齐歌词…", false, cx);
+            .begin_auto_align(self.playback_request.id, mode)
+        else {
+            return;
+        };
+        let manual = mode == AutoAlignMode::Manual;
+        if manual {
+            self.lyrics_loading = false;
+            self.show_toast("正在执行声纹自动对齐歌词…", false, cx);
+        }
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
-        let part_title = match &track.source {
-            TrackSource::BiliVideo { part_title, .. } => part_title.as_deref(),
-            _ => None,
-        };
-        let effective_title = effective_search_title(&track.title, part_title);
         let ffmpeg_path = (!self.settings.ffmpeg_path.trim().is_empty())
             .then(|| PathBuf::from(self.settings.ffmpeg_path.trim()));
 
@@ -1856,13 +1971,10 @@ impl AppState {
                     state.playback_request.id,
                     still_current,
                 ) {
-                    state.auto_lyrics_running = state.lyrics_request.is_auto_align_running();
-                    cx.notify();
                     return;
                 }
-                state.auto_lyrics_running = false;
                 match res {
-                    Ok(Ok(aligned)) => {
+                    Ok(Ok(aligned)) if manual || aligned.reference.is_some() => {
                         let cached = lyrics_data_to_cached(&aligned.lyrics, 0.0, false);
                         let _ =
                             save_cached_lyrics(&state.services.store, &primary_key, &cached, false);
@@ -1875,19 +1987,25 @@ impl AppState {
                             false,
                             cx,
                         );
-                        state.show_toast(
-                            format!(
-                                "自动对齐成功（偏移 {:+.2}s · 置信度 {:.0}%）",
-                                aligned.offset_secs,
-                                aligned.confidence * 100.0
-                            ),
-                            false,
-                            cx,
-                        );
+                        if manual {
+                            state.show_toast(
+                                format!(
+                                    "自动对齐成功（偏移 {:+.2}s · 置信度 {:.0}%）",
+                                    aligned.offset_secs,
+                                    aligned.confidence * 100.0
+                                ),
+                                false,
+                                cx,
+                            );
+                        }
                     }
-                    Ok(Err(e)) => state.show_toast(format!("自动对齐失败: {e}"), true, cx),
-                    Err(e) if e.is_cancelled() => {}
-                    Err(e) => state.show_toast(format!("自动对齐任务异常: {e}"), true, cx),
+                    Ok(Err(e)) if manual => {
+                        state.show_toast(format!("自动对齐失败: {e}"), true, cx)
+                    }
+                    Err(e) if manual && !e.is_cancelled() => {
+                        state.show_toast(format!("自动对齐任务异常: {e}"), true, cx)
+                    }
+                    _ => {}
                 }
                 state.notify_playback(cx);
             });
@@ -2155,6 +2273,14 @@ impl AppState {
     }
 }
 
+fn lyrics_alignment_title(track: &TrackItem) -> String {
+    let part_title = match &track.source {
+        TrackSource::BiliVideo { part_title, .. } => part_title.as_deref(),
+        _ => None,
+    };
+    effective_search_title(&track.title, part_title)
+}
+
 fn lyrics_cache_keys(track: &TrackItem) -> (String, Option<String>) {
     match &track.source {
         TrackSource::BiliVideo { bvid, cid, .. } if *cid > 0 => {
@@ -2214,26 +2340,26 @@ pub fn lyrics_source_display(source: Option<&str>) -> &'static str {
     }
 }
 
-fn is_usable_cached_lyrics(cached: &CachedLyrics) -> bool {
-    if cached
+fn is_protected_cached_lyrics(cached: &CachedLyrics) -> bool {
+    cached
         .extra
         .get("manual")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
-    {
-        return true;
-    }
-    if matches!(
-        cached.source.as_deref(),
-        Some("manual" | "auto" | "bilibili-cc")
-    ) {
-        return true;
-    }
-    cached
-        .extra
-        .get("matcherVersion")
-        .and_then(|v| v.as_u64())
-        .is_some_and(|v| v >= u64::from(SMART_MATCHER_VERSION))
+        || is_protected_lyrics_source(cached.source.as_deref())
+}
+
+fn is_protected_lyrics_source(source: Option<&str>) -> bool {
+    matches!(source, Some("manual" | "auto" | "bilibili-cc"))
+}
+
+fn is_usable_cached_lyrics(cached: &CachedLyrics) -> bool {
+    is_protected_cached_lyrics(cached)
+        || cached
+            .extra
+            .get("matcherVersion")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|v| v >= u64::from(SMART_MATCHER_VERSION))
 }
 
 async fn run_auto_lyrics_task(
@@ -2608,10 +2734,10 @@ fn load_search_history(store: &Store) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CachedLyrics, LyricsData, LyricsRequest, MediaPage, PlayQueue, PlaybackRequest,
-        SMART_MATCHER_VERSION, Store, TrackItem, TrackSource, VideoInfo, commit_lyrics_if_active,
-        is_usable_cached_lyrics, load_cached_lyrics, lyrics_data_to_cached, resolved_video_tracks,
-        save_cached_lyrics,
+        AutoAlignMode, CachedLyrics, LyricsData, LyricsRequest, MediaPage, PlayQueue,
+        PlaybackRequest, SMART_MATCHER_VERSION, Store, TrackItem, TrackSource, VideoInfo,
+        commit_lyrics_if_active, is_usable_cached_lyrics, load_cached_lyrics,
+        lyrics_data_to_cached, resolved_video_tracks, save_cached_lyrics,
     };
     use biu_core::LyricLine;
 
@@ -2762,6 +2888,7 @@ mod tests {
         assert!(task1.await.unwrap_err().is_cancelled());
         assert!(!req.finish(first, 1));
         assert!(req.finish(second, 1));
+        assert!(!req.finish(second, 1));
 
         // Cancelling invalidates an in-flight request.
         let third = req.begin(1);
@@ -2823,6 +2950,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_alignment_owns_the_request_after_preempting_background() {
+        let mut req = LyricsRequest::default();
+        let background = req.begin_auto_align(7, AutoAlignMode::Background).unwrap();
+        let pending = tokio::spawn(std::future::pending::<()>());
+        req.set_abort(background, pending.abort_handle());
+
+        let manual = req.begin_auto_align(7, AutoAlignMode::Manual).unwrap();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let manual_task = tokio::spawn(std::future::pending::<()>());
+        req.set_abort(manual, manual_task.abort_handle());
+
+        assert!(req.begin_auto_align(7, AutoAlignMode::Background).is_none());
+        assert!(!commit_lyrics_if_active(&mut req, background, 7, true));
+        let late_background = tokio::spawn(std::future::pending::<()>());
+        req.set_abort(background, late_background.abort_handle());
+        assert!(late_background.await.unwrap_err().is_cancelled());
+        assert!(!manual_task.is_finished());
+
+        req.cancel();
+        assert!(manual_task.await.unwrap_err().is_cancelled());
+        assert!(!commit_lyrics_if_active(&mut req, manual, 8, true));
+    }
+
+    #[tokio::test]
     async fn stale_auto_align_cannot_overwrite_manual_lyrics_or_new_playback() {
         let dir = TempStoreDir::new("auto-align");
         let store = Store::new(dir.path());
@@ -2830,8 +2981,8 @@ mod tests {
         let mut req = LyricsRequest::default();
 
         // Start auto-alignment on playback generation 1.
-        let align_token = req.begin_auto_align(1);
-        assert!(req.is_auto_align_running());
+        let align_token = req.begin_auto_align(1, AutoAlignMode::Background).unwrap();
+        assert!(req.auto_align == Some(AutoAlignMode::Background));
         let align_task = tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         });
@@ -2839,7 +2990,7 @@ mod tests {
 
         // User manually picks lyrics before alignment finishes.
         let manual_token = req.begin(1);
-        assert!(!req.is_auto_align_running());
+        assert!(req.auto_align.is_none());
         assert!(align_task.await.unwrap_err().is_cancelled());
 
         let manual_data = LyricsData {
@@ -2866,12 +3017,12 @@ mod tests {
         );
 
         // Playback generation mismatch alone also rejects auto-alignment even for the same track.
-        let align_gen1 = req.begin_auto_align(1);
-        assert!(req.is_auto_align_running());
+        let align_gen1 = req.begin_auto_align(1, AutoAlignMode::Background).unwrap();
+        assert!(req.auto_align == Some(AutoAlignMode::Background));
         assert!(!commit_lyrics_if_active(&mut req, align_gen1, 2, true));
         // Cancelling on track switch clears auto-align running state cleanly.
         req.cancel();
-        assert!(!req.is_auto_align_running());
+        assert!(req.auto_align.is_none());
     }
 
     #[test]

@@ -103,6 +103,52 @@ fn is_rejected_non_song_title(title: &str) -> bool {
         || has_word(title, "playlist")
 }
 
+/// Decide if metadata lyrics warrant background voiceprint alignment.
+pub fn should_auto_align(
+    title: &str,
+    has_lyrics: bool,
+    matched_duration_secs: Option<f64>,
+    actual_duration_secs: Option<f64>,
+    match_score: Option<i32>,
+) -> bool {
+    if title.trim().is_empty() || is_rejected_non_song_title(title) {
+        return false;
+    }
+    // Skip clearly non-vocal instrumental tracks when automatic triggering runs.
+    let lower = title.to_ascii_lowercase();
+    if contains_any(
+        &lower,
+        &["纯音乐", "伴奏", "off vocal", "offvocal", "inst."],
+    ) || has_word(&lower, "instrumental")
+        || has_word(&lower, "karaoke")
+    {
+        return false;
+    }
+    if !has_lyrics {
+        return true;
+    }
+    if is_live(&lower)
+        || contains_any(&lower, &["music video", "切片", "巡演", "弹唱", "清唱"])
+        || has_word(&lower, "mv")
+        || has_word(&lower, "pv")
+    {
+        return true;
+    }
+    if let (Some(matched_dur), Some(actual_dur)) = (matched_duration_secs, actual_duration_secs)
+        && matched_dur > 0.0
+        && actual_dur > 0.0
+        && (matched_dur - actual_dur).abs() > 3.0
+    {
+        return true;
+    }
+    if let Some(score) = match_score
+        && score < 56
+    {
+        return true;
+    }
+    false
+}
+
 fn select_verified_match<T>(
     mut matches: Vec<(f64, T)>,
     ambiguous: bool,
@@ -937,6 +983,66 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].text, "A B");
         assert_eq!(parsed[1].text, "C D");
+    }
+
+    #[test]
+    fn should_auto_align_covers_live_duration_drift_and_skips_instrumentals() {
+        // Missing lyrics -> auto align
+        assert!(should_auto_align("空の箱", false, None, Some(210.0), None));
+        // Clean studio song with high-confidence match & matching duration -> skip
+        assert!(!should_auto_align(
+            "空の箱 - トゲナシトゲアリ",
+            true,
+            Some(210.0),
+            Some(211.0),
+            Some(82)
+        ));
+        // Live / cover / MV -> auto align even if text lyrics matched
+        assert!(should_auto_align(
+            "【Live现场】空の箱 武道馆",
+            true,
+            Some(210.0),
+            Some(211.0),
+            Some(82)
+        ));
+        assert!(should_auto_align(
+            "空の箱 Official MV",
+            true,
+            Some(210.0),
+            Some(210.5),
+            Some(82)
+        ));
+        // Duration drift > 3s -> auto align
+        assert!(should_auto_align(
+            "空の箱",
+            true,
+            Some(210.0),
+            Some(225.0),
+            Some(82)
+        ));
+        // Low match confidence -> auto align
+        assert!(should_auto_align(
+            "空の箱",
+            true,
+            Some(210.0),
+            Some(210.5),
+            Some(48)
+        ));
+        // Compilations / tutorials / instrumentals -> never auto align
+        assert!(!should_auto_align(
+            "周杰伦经典歌曲合集",
+            false,
+            None,
+            Some(300.0),
+            None
+        ));
+        assert!(!should_auto_align(
+            "空の箱 (off vocal 伴奏)",
+            false,
+            None,
+            Some(210.0),
+            None
+        ));
     }
 
     #[test]
