@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use biu_core::range_stream::RemoteRangeSource;
 use symphonia::core::io::MediaSource;
 
 /// Default poll interval while waiting for more bytes of a growing file.
@@ -32,6 +33,9 @@ pub enum AudioSource {
         /// Set by the downloader on a fatal download error.
         error: Arc<Mutex<Option<String>>>,
     },
+    /// On-demand HTTP `Range` random-access stream (used for long/large tracks such as 2-hour+
+    /// concerts and >1 GiB Hi-Res FLAC without downloading the full file to disk).
+    RemoteRange(Arc<RemoteRangeSource>),
     /// In-memory encoded bytes.
     Bytes {
         data: Arc<[u8]>,
@@ -64,6 +68,7 @@ impl AudioSource {
     pub fn hint_extension(&self) -> Option<String> {
         match self {
             Self::File(path) | Self::StreamingFile { path, .. } => ext_of(path),
+            Self::RemoteRange(remote) => remote.hint_extension(),
             Self::Bytes { hint_ext, .. } => hint_ext.clone(),
         }
     }
@@ -72,7 +77,7 @@ impl AudioSource {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::File(path) | Self::StreamingFile { path, .. } => Some(path),
-            Self::Bytes { .. } => None,
+            Self::RemoteRange(_) | Self::Bytes { .. } => None,
         }
     }
 
@@ -86,9 +91,9 @@ impl AudioSource {
         self.open_media_source_cancellable(&[])
     }
 
-    /// Like [`open_media_source`](Self::open_media_source), but a growing file stops waiting
-    /// (open or read) as soon as any flag in `cancel` is set, returning a
-    /// [`is_cancelled`]-style error within about one poll interval.
+    /// Like [`open_media_source`](Self::open_media_source), but a growing or remote range source
+    /// stops waiting as soon as any flag in `cancel` is set, returning a [`is_cancelled`]-style
+    /// error within about one poll interval.
     pub fn open_media_source_cancellable(
         &self,
         cancel: &[Arc<AtomicBool>],
@@ -110,8 +115,57 @@ impl AudioSource {
                 GROWING_IDLE_TIMEOUT,
                 cancel.to_vec(),
             )?),
+            Self::RemoteRange(remote) => Box::new(RemoteRangeMediaSource {
+                remote: remote.clone(),
+                pos: 0,
+                cancel: cancel.to_vec(),
+            }),
             Self::Bytes { data, .. } => Box::new(Cursor::new(data.clone())),
         })
+    }
+}
+
+/// `Read + Seek + MediaSource` adapter over [`RemoteRangeSource`].
+pub struct RemoteRangeMediaSource {
+    remote: Arc<RemoteRangeSource>,
+    pos: u64,
+    cancel: Vec<Arc<AtomicBool>>,
+}
+
+impl Read for RemoteRangeMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.remote.read_at(self.pos, buf, &self.cancel)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for RemoteRangeMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let total = self.remote.total_bytes();
+        let target = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => total as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before start of stream",
+            ));
+        }
+        self.pos = (target as u64).min(total);
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for RemoteRangeMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.remote.total_bytes())
     }
 }
 

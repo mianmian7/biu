@@ -310,6 +310,13 @@ impl MediaCache {
         format!("{:x}", Sha256::digest(resource.as_bytes()))
     }
 
+    /// Check if a completed cache entry already exists on disk for `url` (without starting a download).
+    pub async fn lookup_ready(&self, url: &Url) -> Option<PreparedAudio> {
+        let key = Self::key(url);
+        let _storage = self.storage.lock().await;
+        self.lookup(&key).await
+    }
+
     async fn lookup(&self, key: &str) -> Option<PreparedAudio> {
         let meta: Metadata =
             serde_json::from_slice(&tokio::fs::read(self.path(key, "json")).await.ok()?).ok()?;
@@ -648,7 +655,7 @@ async fn until_cancelled<T>(
     }
 }
 
-fn valid_content_type(content_type: &str) -> bool {
+pub(crate) fn valid_content_type(content_type: &str) -> bool {
     let mime = content_type
         .split(';')
         .next()

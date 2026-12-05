@@ -94,7 +94,9 @@ pub fn extract_features(samples: &[f32]) -> AudioFeatures {
 struct Bin {
     index: usize,
     pitch: usize,
-    fraction: f32,
+    next_pitch: usize,
+    w0: f32,
+    w1: f32,
 }
 
 pub(super) struct FeatureExtractor {
@@ -102,7 +104,6 @@ pub(super) struct FeatureExtractor {
     bins: Vec<Bin>,
     real: Vec<f32>,
     imag: Vec<f32>,
-    mag: Vec<f32>,
     previous: Vec<f32>,
     samples: Vec<f32>,
     sample_count: usize,
@@ -120,10 +121,14 @@ impl FeatureExtractor {
                     return None;
                 }
                 let pitch = (12.0 * (freq / 440.0).log2() + 69.0).rem_euclid(12.0);
+                let pitch_idx = pitch as usize % 12;
+                let fraction = pitch.fract();
                 Some(Bin {
                     index,
-                    pitch: pitch as usize % 12,
-                    fraction: pitch.fract(),
+                    pitch: pitch_idx,
+                    next_pitch: (pitch_idx + 1) % 12,
+                    w0: 1.0 - fraction,
+                    w1: fraction,
                 })
             })
             .collect();
@@ -132,7 +137,6 @@ impl FeatureExtractor {
             bins,
             real: vec![0.0; FFT_SIZE],
             imag: vec![0.0; FFT_SIZE],
-            mag: vec![0.0; FFT_SIZE / 2],
             previous: vec![0.0; FFT_SIZE / 2],
             samples: Vec::with_capacity(FFT_SIZE + 8192),
             sample_count: 0,
@@ -142,46 +146,102 @@ impl FeatureExtractor {
         }
     }
 
+    #[inline]
+    fn push_frame_spectrum(&mut self, frame_energy: f32, powers: &[f32]) {
+        self.energy.push(frame_energy);
+        let mut flux = 0.0f32;
+        for k in 1..FFT_SIZE / 2 {
+            let mag = powers[k].sqrt();
+            let diff = mag - self.previous[k];
+            if diff > 0.0 {
+                flux += diff;
+            }
+            self.previous[k] = mag;
+        }
+        self.onset.push(flux);
+
+        let mut energy = [0.0f32; 12];
+        for bin in &self.bins {
+            let value = powers[bin.index];
+            energy[bin.pitch] += value * bin.w0;
+            energy[bin.next_pitch] += value * bin.w1;
+        }
+        let sum: f32 = energy.iter().sum();
+        self.chroma.push(if sum > 1e-6 {
+            let inv_sum = 1.0 / sum;
+            energy.map(|v| {
+                let r = v * inv_sum;
+                u8::from(r >= 0.05) + u8::from(r >= 0.1) + u8::from(r >= 0.2) + u8::from(r >= 0.4)
+            })
+        } else {
+            [0; 12]
+        });
+    }
+
     pub(super) fn push(&mut self, samples: impl IntoIterator<Item = f32>) {
         let old_len = self.samples.len();
         self.samples.extend(samples);
         self.sample_count += self.samples.len() - old_len;
         let mut start = 0;
+        let mut powers_a = [0.0f32; FFT_SIZE / 2];
+        let mut powers_b = [0.0f32; FFT_SIZE / 2];
+        let inv_hop = 1.0 / HOP as f32;
+
+        // Pack two consecutive real frames into a single complex FFT (real = frame_a, imag = frame_b)
+        // to cut FFT work in half with zero precision loss.
+        while start + HOP + FFT_SIZE <= self.samples.len() {
+            let frame_a = &self.samples[start..start + FFT_SIZE];
+            let frame_b = &self.samples[start + HOP..start + HOP + FFT_SIZE];
+            let energy_a = frame_a[..HOP].iter().map(|&s| s * s).sum::<f32>() * inv_hop;
+            let energy_b = frame_b[..HOP].iter().map(|&s| s * s).sum::<f32>() * inv_hop;
+
+            for (((re, im), (&sa, &sb)), &gain) in self
+                .real
+                .iter_mut()
+                .zip(&mut self.imag)
+                .zip(frame_a.iter().zip(frame_b))
+                .zip(&self.fft.window)
+            {
+                *re = sa * gain;
+                *im = sb * gain;
+            }
+            self.fft.transform(&mut self.real, &mut self.imag);
+
+            for k in 1..FFT_SIZE / 2 {
+                let mk = FFT_SIZE - k;
+                let zr_k = self.real[k];
+                let zi_k = self.imag[k];
+                let zr_m = self.real[mk];
+                let zi_m = self.imag[mk];
+
+                let xr = 0.5 * (zr_k + zr_m);
+                let xi = 0.5 * (zi_k - zi_m);
+                let yr = 0.5 * (zi_k + zi_m);
+                let yi = 0.5 * (zr_m - zr_k);
+
+                powers_a[k] = xr * xr + xi * xi;
+                powers_b[k] = yr * yr + yi * yi;
+            }
+            self.push_frame_spectrum(energy_a, &powers_a);
+            self.push_frame_spectrum(energy_b, &powers_b);
+            start += HOP * 2;
+        }
+
+        // Trailing single frame (at most one per push).
         while start + FFT_SIZE <= self.samples.len() {
             let frame = &self.samples[start..start + FFT_SIZE];
+            let energy = frame[..HOP].iter().map(|&s| s * s).sum::<f32>() * inv_hop;
             for ((real, &sample), &gain) in self.real.iter_mut().zip(frame).zip(&self.fft.window) {
                 *real = sample * gain;
             }
             self.imag.fill(0.0);
             self.fft.transform(&mut self.real, &mut self.imag);
-            self.energy.push(
-                frame[..HOP]
-                    .iter()
-                    .map(|sample| sample * sample)
-                    .sum::<f32>()
-                    / HOP as f32,
-            );
-            let mut flux = 0.0;
-            for (k, magnitude) in self.mag.iter_mut().enumerate().skip(1) {
-                *magnitude = self.real[k].hypot(self.imag[k]);
-                flux += (*magnitude - self.previous[k]).max(0.0);
+            for k in 1..FFT_SIZE / 2 {
+                let re = self.real[k];
+                let im = self.imag[k];
+                powers_a[k] = re * re + im * im;
             }
-            self.onset.push(flux);
-            std::mem::swap(&mut self.mag, &mut self.previous);
-            let mut energy = [0.0; 12];
-            for bin in &self.bins {
-                let value = self.previous[bin.index].powi(2);
-                energy[bin.pitch] += value * (1.0 - bin.fraction);
-                energy[(bin.pitch + 1) % 12] += value * bin.fraction;
-            }
-            let sum: f32 = energy.iter().sum();
-            self.chroma.push(if sum > 1e-6 {
-                energy.map(|v| {
-                    [0.05, 0.1, 0.2, 0.4].partition_point(|threshold| v / sum >= *threshold) as u8
-                })
-            } else {
-                [0; 12]
-            });
+            self.push_frame_spectrum(energy, &powers_a);
             start += HOP;
         }
         self.samples.copy_within(start.., 0);
@@ -191,20 +251,50 @@ impl FeatureExtractor {
     pub(super) fn finish(self) -> AudioFeatures {
         let weights: [f32; SMOOTH] =
             std::array::from_fn(|i| 0.5 * (1.0 - (TAU * (i as f32 + 0.5) / SMOOTH as f32).cos()));
-        let cens = (0..self.chroma.len())
+        let len = self.chroma.len();
+        let chroma_f32: Vec<[f32; 12]> = self
+            .chroma
+            .iter()
+            .map(|c| std::array::from_fn(|j| f32::from(c[j])))
+            .collect();
+        let half = SMOOTH / 2;
+        let cens = (0..len)
             .map(|index| {
-                let mut row = [0.0; 12];
-                for (i, weight) in weights.iter().enumerate() {
-                    let frame = (index + i)
-                        .saturating_sub(SMOOTH / 2)
-                        .min(self.chroma.len() - 1);
-                    for (output, value) in row.iter_mut().zip(self.chroma[frame]) {
-                        *output += f32::from(value) * weight;
+                let mut row = [0.0f32; 12];
+                if index >= half && index + half < len {
+                    let slice = &chroma_f32[index - half..index - half + SMOOTH];
+                    for (src, &weight) in slice.iter().zip(&weights) {
+                        for j in 0..12 {
+                            row[j] += src[j] * weight;
+                        }
+                    }
+                } else {
+                    for (i, &weight) in weights.iter().enumerate() {
+                        let frame = (index + i).saturating_sub(half).min(len - 1);
+                        let src = &chroma_f32[frame];
+                        for j in 0..12 {
+                            row[j] += src[j] * weight;
+                        }
                     }
                 }
-                let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let norm = (row[0] * row[0]
+                    + row[1] * row[1]
+                    + row[2] * row[2]
+                    + row[3] * row[3]
+                    + row[4] * row[4]
+                    + row[5] * row[5]
+                    + row[6] * row[6]
+                    + row[7] * row[7]
+                    + row[8] * row[8]
+                    + row[9] * row[9]
+                    + row[10] * row[10]
+                    + row[11] * row[11])
+                    .sqrt();
                 if norm > 1e-6 {
-                    row.iter_mut().for_each(|value| *value /= norm);
+                    let inv = 1.0 / norm;
+                    for v in &mut row {
+                        *v *= inv;
+                    }
                 }
                 row
             })

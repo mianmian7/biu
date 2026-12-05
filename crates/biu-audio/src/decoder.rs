@@ -3,7 +3,7 @@
 //! Every backend produces interleaved **stereo** `f32` samples in `[-1.0, 1.0]`.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,7 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase, Timestamp};
 
+use crate::fmp4::{SidxIndex, SplicedMediaSource};
 use crate::source::AudioSource;
 
 /// Give up on a stream after this many consecutive undecodable packets.
@@ -72,15 +73,12 @@ pub fn open_decoder(
     opts: &DecoderOptions,
 ) -> Result<Box<dyn Decoder>> {
     let start_secs = sanitize_secs(start_secs);
-    let sym_err = match SymphoniaDecoder::open_cancellable(source.clone(), opts.cancel.clone()) {
-        Ok(mut dec) => {
-            if start_secs > 0.0 {
-                dec.seek(start_secs)?;
-            }
-            return Ok(Box::new(dec));
-        }
-        Err(e) => e,
-    };
+    let sym_err =
+        match SymphoniaDecoder::open_at_cancellable(source.clone(), start_secs, opts.cancel.clone())
+        {
+            Ok(dec) => return Ok(Box::new(dec)),
+            Err(e) => e,
+        };
     if opts
         .cancel
         .as_ref()
@@ -182,6 +180,7 @@ fn clamp_sample(s: f32) -> f32 {
 pub struct SymphoniaDecoder {
     source: AudioSource,
     cancel: Option<Arc<AtomicBool>>,
+    sidx: Option<SidxIndex>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -205,7 +204,36 @@ impl SymphoniaDecoder {
 
     /// Like [`open`](Self::open); setting `cancel` interrupts blocked streaming reads.
     pub fn open_cancellable(source: AudioSource, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
+        Self::open_at_cancellable(source, 0.0, cancel)
+    }
+
+    /// Probe and open `source` positioned at `start_secs`. When `source` is a seekable DASH
+    /// fMP4 with a `sidx` index, jumps straight to the target fragment in a single read.
+    pub fn open_at_cancellable(
+        source: AudioSource,
+        start_secs: f64,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
+        let start_secs = sanitize_secs(start_secs);
         let mut dec = Self::open_unprimed(source, cancel)?;
+        if start_secs > 0.0 {
+            if dec.sidx.is_some() {
+                dec.seek(start_secs)?;
+                let mut first = Vec::new();
+                if !dec.decode_raw(&mut first)? {
+                    bail!("stream contains no decodable audio at {start_secs:.2}s");
+                }
+                dec.pending.extend(first);
+                return Ok(dec);
+            }
+            let mut first = Vec::new();
+            if !dec.decode_raw(&mut first)? {
+                bail!("stream contains no decodable audio");
+            }
+            dec.pending.extend(first);
+            dec.seek(start_secs)?;
+            return Ok(dec);
+        }
         let mut first = Vec::new();
         if !dec.decode_raw(&mut first)? {
             bail!("stream contains no decodable audio");
@@ -215,9 +243,39 @@ impl SymphoniaDecoder {
     }
 
     fn open_unprimed(source: AudioSource, cancel: Option<Arc<AtomicBool>>) -> Result<Self> {
-        let ms = source
+        let mut ms = source
             .open_media_source_cancellable(cancel.as_slice())
             .context("open media source")?;
+        let sidx = if !source.is_growing() && ms.is_seekable() {
+            let parsed = SidxIndex::parse_from_reader(&mut ms);
+            let _ = ms.seek(io::SeekFrom::Start(0));
+            parsed
+        } else {
+            None
+        };
+        let open_ms: Box<dyn symphonia::core::io::MediaSource> =
+            if let (AudioSource::RemoteRange(_), Some(idx)) = (&source, sidx.as_ref()) {
+                if let Some(first_seg) = idx.entries.first() {
+                    Box::new(SplicedMediaSource::new(
+                        idx.header_bytes.clone(),
+                        ms,
+                        first_seg.byte_offset,
+                    ))
+                } else {
+                    ms
+                }
+            } else {
+                ms
+            };
+        Self::open_from_media_source(source, cancel, open_ms, sidx)
+    }
+
+    fn open_from_media_source(
+        source: AudioSource,
+        cancel: Option<Arc<AtomicBool>>,
+        ms: Box<dyn symphonia::core::io::MediaSource>,
+        sidx: Option<SidxIndex>,
+    ) -> Result<Self> {
         let mss = MediaSourceStream::new(ms, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = source.hint_extension() {
@@ -264,11 +322,17 @@ impl SymphoniaDecoder {
                 .filter(|_| sample_rate > 0)
                 .map(|n| n as f64 / sample_rate as f64)
         })
+        .or_else(|| {
+            sidx.as_ref()
+                .map(|idx| idx.total_duration_secs)
+                .filter(|d| *d > 0.0)
+        })
         .filter(|d| d.is_finite() && *d > 0.0);
         let track_id = track.id;
         Ok(Self {
             source,
             cancel,
+            sidx,
             format,
             decoder,
             track_id,
@@ -445,6 +509,33 @@ impl Decoder for SymphoniaDecoder {
         if let Some(d) = self.duration_secs {
             secs = secs.min(d);
         }
+        // Fast O(1) DASH fMP4 seek via `sidx`: splice `ftyp + moov + sidx` directly in front of
+        // the target fragment's byte offset so seeking a 2-hour 2 GB Hi-Res file takes 1 Range read.
+        if let Some(sidx) = self.sidx.clone()
+            && self.sample_rate > 0
+            && let Some(seg) = sidx.find_segment(secs)
+        {
+            let ms = self
+                .source
+                .open_media_source_cancellable(self.cancel.as_slice())
+                .context("reopen media source for sidx seek")?;
+            let spliced = Box::new(SplicedMediaSource::new(
+                sidx.header_bytes.clone(),
+                ms,
+                seg.byte_offset,
+            ));
+            let mut fresh = Self::open_from_media_source(
+                self.source.clone(),
+                self.cancel.clone(),
+                spliced,
+                Some(sidx),
+            )?;
+            let rate = fresh.sample_rate.max(self.sample_rate).max(1) as f64;
+            fresh.pos_frames = (seg.start_secs * rate).round() as u64;
+            fresh.skip_frames = ((secs - seg.start_secs).max(0.0) * rate).round() as u64;
+            *self = fresh;
+            return Ok(secs);
+        }
         // A still-downloading stream cannot be byte-seeked safely (the target may not exist
         // yet); decode forward instead.
         let growing = self.source.is_growing();
@@ -595,6 +686,24 @@ impl FfmpegDecoder {
             AudioSource::File(p) => Some(p.clone()),
             _ => None,
         };
+        // For RemoteRange fMP4 streams with `sidx`, splice directly to the target fragment so
+        // ffmpeg only receives bytes from `seg.byte_offset` onward + a tiny intra-segment `-ss`.
+        let mut pipe_splice: Option<(Arc<[u8]>, u64)> = None;
+        let mut pipe_ss_secs = start_secs;
+        if path_input.is_none()
+            && start_secs > 0.0
+            && matches!(self.source, AudioSource::RemoteRange(_))
+        {
+            let mut cancel_list = Vec::new();
+            cancel_list.extend(self.cancel.clone());
+            if let Ok(mut ms) = self.source.open_media_source_cancellable(&cancel_list)
+                && let Some(idx) = SidxIndex::parse_from_reader(&mut ms)
+                && let Some(seg) = idx.find_segment(start_secs)
+            {
+                pipe_splice = Some((idx.header_bytes, seg.byte_offset));
+                pipe_ss_secs = (start_secs - seg.start_secs).max(0.0);
+            }
+        }
         let mut cmd = Command::new(&self.ffmpeg);
         cmd.arg("-hide_banner").arg("-loglevel").arg("info");
         if path_input.is_some() {
@@ -608,9 +717,9 @@ impl FfmpegDecoder {
             Some(p) => cmd.arg(p),
             None => cmd.arg("pipe:0"),
         };
-        if path_input.is_none() && start_secs > 0.0 {
+        if path_input.is_none() && pipe_ss_secs > 0.0 {
             // Non-seekable pipes cannot use input-side `-ss` reliably on MP4/fMP4.
-            cmd.arg("-ss").arg(format!("{start_secs:.3}"));
+            cmd.arg("-ss").arg(format!("{pipe_ss_secs:.3}"));
         }
         cmd.args(["-vn", "-sn", "-dn", "-f", "f32le", "-acodec", "pcm_f32le"])
             .arg("-ac")
@@ -652,10 +761,16 @@ impl FfmpegDecoder {
                     let record = |msg: String| {
                         *error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg);
                     };
-                    let mut ms = match src.open_media_source_cancellable(&cancel) {
+                    let raw_ms = match src.open_media_source_cancellable(&cancel) {
                         Ok(ms) => ms,
                         Err(e) => return record(format!("open input: {e}")),
                     };
+                    let mut ms: Box<dyn symphonia::core::io::MediaSource> =
+                        if let Some((prefix, start_off)) = pipe_splice {
+                            Box::new(SplicedMediaSource::new(prefix, raw_ms, start_off))
+                        } else {
+                            raw_ms
+                        };
                     let mut buf = vec![0u8; 64 * 1024];
                     loop {
                         match ms.read(&mut buf) {

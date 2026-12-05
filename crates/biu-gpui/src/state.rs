@@ -4,7 +4,9 @@ use biu_audio::{
     AudioEngine, AudioEvent, AudioSource, MediaControlAction, MediaControlsBridge,
     MediaControlsConfig, PlayQueue, PlaybackSnapshot, PlaybackState, SPECTRUM_BARS,
 };
-use biu_core::auto_lyrics::{format_lrc, run_auto_lyrics, AutoLyrics};
+use biu_core::auto_lyrics::{
+    AutoLyrics, LyricsHint, format_lrc, run_auto_lyrics_with_hint, should_auto_align,
+};
 use biu_core::bili::BiliClient;
 use biu_core::download::{DownloadFormat, DownloadManager};
 use biu_core::image_cache::{ImageCache, ThumbSize};
@@ -13,6 +15,7 @@ use biu_core::lyrics::matcher::{
 };
 use biu_core::lyrics::{load_cached_lyrics, save_cached_lyrics, CachedLyrics, LyricsClient};
 use biu_core::media_cache::{MediaCache, PreparedAudio};
+use biu_core::range_stream::RemoteRangeSource;
 use biu_core::store::Store;
 use biu_core::updater::{
     UpdateChannel, UpdateCheckResult, UpdateInfo, UpdaterClient, install_and_relaunch,
@@ -196,12 +199,15 @@ pub struct AppState {
     pub lyrics_offset_secs: f64,
     pub lyrics_loading: bool,
     pub auto_lyrics_running: bool,
+    active_auto_lyrics_abort: Option<tokio::task::AbortHandle>,
+    lyrics_match_outcome: Option<LyricsMatchOutcome>,
     pub current_video_pages: Vec<MediaPage>,
     pub current_audio_badge: Option<String>,
     pub current_track_liked: bool,
     pub resolve_request_id: u64,
     pub audio_generation: u64,
     pub active_prepared: Option<PreparedAudio>,
+    active_remote_range: Option<Arc<RemoteRangeSource>>,
     active_resolve_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     active_resolve_abort: Option<tokio::task::AbortHandle>,
     pub current_track_audio_path: Option<PathBuf>,
@@ -262,12 +268,15 @@ impl AppState {
             lyrics_offset_secs: 0.0,
             lyrics_loading: false,
             auto_lyrics_running: false,
+            active_auto_lyrics_abort: None,
+            lyrics_match_outcome: None,
             current_video_pages: Vec::new(),
             current_audio_badge: None,
             current_track_liked: false,
             resolve_request_id: 0,
             audio_generation: 0,
             active_prepared: None,
+            active_remote_range: None,
             active_resolve_cancel: None,
             active_resolve_abort: None,
             current_track_audio_path: None,
@@ -709,13 +718,25 @@ impl AppState {
         }
     }
 
+    fn cancel_active_auto_lyrics(&mut self) {
+        if let Some(handle) = self.active_auto_lyrics_abort.take() {
+            handle.abort();
+        }
+        self.auto_lyrics_running = false;
+    }
+
     fn invalidate_active_playback(&mut self) {
         self.cancel_active_resolve();
+        self.cancel_active_auto_lyrics();
+        self.lyrics_match_outcome = None;
         self.resolve_request_id = self.resolve_request_id.wrapping_add(1);
         self.audio_generation = 0;
         self.services.audio.stop();
         if let Some(prev) = self.active_prepared.take() {
             prev.abort();
+        }
+        if let Some(prev_remote) = self.active_remote_range.take() {
+            prev_remote.abort();
         }
         self.snapshot = self.services.audio.snapshot();
         self.current_track_audio_path = None;
@@ -1188,10 +1209,15 @@ impl AppState {
         // aborting the previous cache fill so stale streams never starve permits or emit
         // spurious "streaming download aborted" errors.
         self.cancel_active_resolve();
+        self.cancel_active_auto_lyrics();
+        self.lyrics_match_outcome = None;
         self.audio_generation = 0;
         self.services.audio.stop();
         if let Some(prev) = self.active_prepared.take() {
             prev.abort();
+        }
+        if let Some(prev_remote) = self.active_remote_range.take() {
+            prev_remote.abort();
         }
         self.snapshot = self.services.audio.snapshot();
         self.resolve_request_id = self.resolve_request_id.wrapping_add(1);
@@ -1283,22 +1309,24 @@ impl AppState {
 
             let _ = this.update(cx, |state, cx| {
                 if state.resolve_request_id != req_id {
-                    if let Ok(Ok((_, Some(prep), _, _))) = resolve_res {
-                        prep.abort();
+                    if let Ok(Ok(resolved)) = resolve_res {
+                        resolved.abort();
                     }
                     return;
                 }
                 state.active_resolve_cancel = None;
                 state.active_resolve_abort = None;
                 match resolve_res {
-                    Ok(Ok((source, prepared, file_path, audio_badge))) => {
-                        state.active_prepared = prepared;
-                        state.current_track_audio_path = file_path;
-                        state.current_audio_badge = audio_badge;
-                        let audio_gen = state.services.audio.play(source, 0.0);
+                    Ok(Ok(resolved)) => {
+                        state.active_prepared = resolved.prepared;
+                        state.active_remote_range = resolved.remote_range;
+                        state.current_track_audio_path = resolved.file_path;
+                        state.current_audio_badge = resolved.audio_badge;
+                        let audio_gen = state.services.audio.play(resolved.source, 0.0);
                         state.audio_generation = audio_gen;
                         state.snapshot = state.services.audio.snapshot();
                         state.update_os_media_metadata(&track);
+                        state.maybe_trigger_auto_voiceprint_align(cx);
                     }
                     Ok(Err(err)) => {
                         if !cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -1349,15 +1377,24 @@ impl AppState {
                                 if let Ok(Some(cached)) = load_cached_lyrics(&services.store, key)
                                     && is_usable_cached_lyrics(&cached)
                                 {
+                                    let protected = is_protected_cached_lyrics(&cached);
                                     let saved_offset_secs = (cached.offset / 1000.0).clamp(-30.0, 30.0);
                                     let mut raw = cached;
                                     raw.offset = 0.0;
                                     let data = raw.data();
                                     if !data.lines.is_empty() {
-                                        return Ok::<(LyricsData, f64, bool), anyhow::Error>((
+                                        return Ok::<
+                                            (LyricsData, f64, bool, LyricsLoadMeta),
+                                            anyhow::Error,
+                                        >((
                                             data,
                                             saved_offset_secs,
                                             false,
+                                            LyricsLoadMeta {
+                                                from_protected_cache: protected,
+                                                matched_candidate: None,
+                                                match_score: None,
+                                            },
                                         ));
                                     }
                                 }
@@ -1372,6 +1409,7 @@ impl AppState {
                         )
                         .await
                         {
+                            let is_cc = matched.lyrics.source.as_deref() == Some("bilibili-cc");
                             let cached = lyrics_data_to_cached(&matched.lyrics, 0.0, false);
                             let _ = save_cached_lyrics(
                                 &services.store,
@@ -1379,9 +1417,27 @@ impl AppState {
                                 &cached,
                                 force_rematch,
                             );
-                            return Ok((matched.lyrics, 0.0, true));
+                            return Ok((
+                                matched.lyrics,
+                                0.0,
+                                true,
+                                LyricsLoadMeta {
+                                    from_protected_cache: is_cc,
+                                    matched_candidate: matched.matched_candidate,
+                                    match_score: Some(matched.score),
+                                },
+                            ));
                         }
-                        Ok((LyricsData::default(), 0.0, true))
+                        Ok((
+                            LyricsData::default(),
+                            0.0,
+                            true,
+                            LyricsLoadMeta {
+                                from_protected_cache: false,
+                                matched_candidate: None,
+                                match_score: None,
+                            },
+                        ))
                     }
                 })
                 .await;
@@ -1392,11 +1448,19 @@ impl AppState {
                     .is_some_and(|t| t.id == track_id);
                 if matches_current && state.resolve_request_id == req_id {
                     state.lyrics_loading = false;
-                    if let Ok(Ok((data, saved_offset, fresh))) = res {
+                    if let Ok(Ok((data, saved_offset, fresh, meta))) = res {
                         let found = !data.lines.is_empty();
                         let source_label = lyrics_source_display(data.source.as_deref());
                         state.lyrics = data;
                         state.lyrics_offset_secs = saved_offset;
+                        state.lyrics_match_outcome = Some(LyricsMatchOutcome {
+                            req_id,
+                            from_protected_cache: meta.from_protected_cache,
+                            has_lyrics: found,
+                            matched_candidate: meta.matched_candidate,
+                            match_score: meta.match_score,
+                            auto_align_triggered: false,
+                        });
                         if force_rematch && fresh {
                             if found {
                                 state.show_toast(
@@ -1408,6 +1472,7 @@ impl AppState {
                                 state.show_toast("未找到匹配歌词，可尝试手动搜索或声纹对齐", true, cx);
                             }
                         }
+                        state.maybe_trigger_auto_voiceprint_align(cx);
                     }
                     state.notify_playback(cx);
                 }
@@ -1421,6 +1486,8 @@ impl AppState {
             return;
         };
         let req_id = self.resolve_request_id;
+        self.cancel_active_auto_lyrics();
+        self.lyrics_match_outcome = None;
         self.lyrics_loading = true;
         self.show_toast("正在多源智能匹配歌词…", false, cx);
         self.load_lyrics_for_track(&track, req_id, true, cx);
@@ -1438,6 +1505,8 @@ impl AppState {
         if bvid.is_empty() {
             return;
         }
+        self.cancel_active_auto_lyrics();
+        self.lyrics_match_outcome = None;
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
@@ -1491,6 +1560,8 @@ impl AppState {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
+        self.cancel_active_auto_lyrics();
+        self.lyrics_match_outcome = None;
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
         let (primary_key, _) = lyrics_cache_keys(&track);
@@ -1537,6 +1608,81 @@ impl AppState {
     }
 
     pub fn trigger_auto_lyrics(&mut self, cx: &mut Context<Self>) {
+        let hint = self.current_lyrics_hint();
+        self.start_auto_lyrics(false, hint, cx);
+    }
+
+    fn current_lyrics_hint(&self) -> Option<LyricsHint> {
+        let outcome = self.lyrics_match_outcome.as_ref()?;
+        if outcome.req_id != self.resolve_request_id || self.lyrics.lines.is_empty() {
+            return None;
+        }
+        let candidate = outcome.matched_candidate.clone()?;
+        Some(LyricsHint {
+            candidate,
+            lyrics: self.lyrics.clone(),
+        })
+    }
+
+    fn maybe_trigger_auto_voiceprint_align(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.auto_voiceprint_align || self.auto_lyrics_running {
+            return;
+        }
+        let req_id = self.resolve_request_id;
+        let Some(outcome) = self.lyrics_match_outcome.as_ref() else {
+            return;
+        };
+        if outcome.req_id != req_id
+            || outcome.from_protected_cache
+            || outcome.auto_align_triggered
+        {
+            return;
+        }
+        // Only auto-trigger once audio is ready or actively streaming (never for on-demand range streams).
+        if self.active_remote_range.is_some() || self.audio_path_or_stream().is_err() {
+            return;
+        }
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        let actual_duration = (self.snapshot.duration_secs > 0.0)
+            .then_some(self.snapshot.duration_secs)
+            .or_else(|| (track.duration_secs > 0.0).then_some(track.duration_secs));
+        // Cap automatic background alignment at 15 minutes (manual button still supports up to 30 min).
+        if actual_duration.is_some_and(|d| d > 15.0 * 60.0) {
+            return;
+        }
+        let part_title = match &track.source {
+            TrackSource::BiliVideo { part_title, .. } => part_title.as_deref(),
+            _ => None,
+        };
+        let effective_title = effective_search_title(&track.title, part_title);
+        let matched_duration = outcome
+            .matched_candidate
+            .as_ref()
+            .and_then(|c| c.duration_secs);
+        if !should_auto_align(
+            &effective_title,
+            outcome.has_lyrics,
+            matched_duration,
+            actual_duration,
+            outcome.match_score,
+        ) {
+            return;
+        }
+        let hint = self.current_lyrics_hint();
+        if let Some(outcome_mut) = self.lyrics_match_outcome.as_mut() {
+            outcome_mut.auto_align_triggered = true;
+        }
+        self.start_auto_lyrics(true, hint, cx);
+    }
+
+    fn start_auto_lyrics(
+        &mut self,
+        silent: bool,
+        hint: Option<LyricsHint>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(track) = self.current_track().cloned() else {
             return;
         };
@@ -1546,14 +1692,19 @@ impl AppState {
         let wait_target = match self.audio_path_or_stream() {
             Ok(target) => target,
             Err(msg) => {
-                self.show_toast(msg, true, cx);
+                if !silent {
+                    self.show_toast(msg, true, cx);
+                }
                 return;
             }
         };
         self.auto_lyrics_running = true;
-        self.show_toast("正在执行声纹自动对齐歌词…", false, cx);
+        if !silent {
+            self.show_toast("正在执行声纹自动对齐歌词…", false, cx);
+        }
         let services = self.services.clone();
         let expected_track_id = track.id.clone();
+        let expected_req_id = self.resolve_request_id;
         let (primary_key, _) = lyrics_cache_keys(&track);
         let part_title = match &track.source {
             TrackSource::BiliVideo { part_title, .. } => part_title.as_deref(),
@@ -1563,40 +1714,54 @@ impl AppState {
         let ffmpeg_path = (!self.settings.ffmpeg_path.trim().is_empty())
             .then(|| PathBuf::from(self.settings.ffmpeg_path.trim()));
 
+        let svc = services.clone();
+        let task_handle = services.rt.spawn(async move {
+            let audio_path = wait_for_audio_target(wait_target).await?;
+            run_auto_lyrics_task(
+                svc,
+                primary_key,
+                audio_path,
+                effective_title,
+                track.artist.clone(),
+                ffmpeg_path,
+                hint,
+            )
+            .await
+        });
+        self.active_auto_lyrics_abort = Some(task_handle.abort_handle());
+        self.notify_ui(cx);
+
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let svc = services.clone();
-            let res = services
-                .rt
-                .spawn(async move {
-                    let audio_path = wait_for_audio_target(wait_target).await?;
-                    run_auto_lyrics_task(
-                        svc,
-                        primary_key,
-                        audio_path,
-                        effective_title,
-                        track.artist.clone(),
-                        ffmpeg_path,
-                    )
-                    .await
-                })
-                .await;
+            let res = task_handle.await;
 
             let _ = this.update(cx, |state, cx| {
-                state.auto_lyrics_running = false;
-                let still_current = state
-                    .current_track()
-                    .is_some_and(|t| t.id == expected_track_id);
+                let still_current = state.resolve_request_id == expected_req_id
+                    && state
+                        .current_track()
+                        .is_some_and(|t| t.id == expected_track_id);
                 if !still_current {
-                    cx.notify();
                     return;
                 }
+                state.auto_lyrics_running = false;
+                state.active_auto_lyrics_abort = None;
                 match res {
                     Ok(Ok(aligned)) => {
                         state.lyrics = aligned.lyrics;
                         state.lyrics_offset_secs = 0.0;
+                        if let Some(outcome) = state.lyrics_match_outcome.as_mut()
+                            && outcome.req_id == expected_req_id
+                        {
+                            outcome.from_protected_cache = true;
+                            outcome.has_lyrics = true;
+                        }
                         state.show_toast(
                             format!(
-                                "自动对齐成功（偏移 {:+.2}s · 置信度 {:.0}%）",
+                                "{}（偏移 {:+.2}s · 置信度 {:.0}%）",
+                                if silent {
+                                    "已自动声纹对齐歌词"
+                                } else {
+                                    "自动对齐成功"
+                                },
                                 aligned.offset_secs,
                                 aligned.confidence * 100.0
                             ),
@@ -1604,10 +1769,22 @@ impl AppState {
                             cx,
                         );
                     }
-                    Ok(Err(e)) => state.show_toast(format!("自动对齐失败: {e}"), true, cx),
-                    Err(e) => state.show_toast(format!("自动对齐任务异常: {e}"), true, cx),
+                    Ok(Err(e)) => {
+                        if silent {
+                            log::debug!("background auto voiceprint alignment skipped: {e}");
+                        } else {
+                            state.show_toast(format!("自动对齐失败: {e}"), true, cx);
+                        }
+                    }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        if !silent {
+                            state.show_toast(format!("自动对齐任务异常: {e}"), true, cx);
+                        }
+                    }
                 }
                 state.notify_playback(cx);
+                state.notify_ui(cx);
             });
         })
         .detach();
@@ -1652,6 +1829,9 @@ impl AppState {
             if committed.exists() {
                 return Ok(AudioPathTarget::Ready(committed));
             }
+        }
+        if self.active_remote_range.is_some() {
+            return Err("超长音频按需流式播放暂不支持声纹自动对齐，可使用手动搜索或 B 站 CC 字幕");
         }
         Err("当前歌曲尚未开始加载音频，请稍候再试")
     }
@@ -1808,6 +1988,21 @@ fn lyrics_cache_keys(track: &TrackItem) -> (String, Option<String>) {
     }
 }
 
+struct LyricsLoadMeta {
+    from_protected_cache: bool,
+    matched_candidate: Option<LyricsCandidate>,
+    match_score: Option<i32>,
+}
+
+struct LyricsMatchOutcome {
+    req_id: u64,
+    from_protected_cache: bool,
+    has_lyrics: bool,
+    matched_candidate: Option<LyricsCandidate>,
+    match_score: Option<i32>,
+    auto_align_triggered: bool,
+}
+
 enum AudioPathTarget {
     Ready(PathBuf),
     Streaming {
@@ -1825,7 +2020,7 @@ async fn wait_for_audio_target(target: AudioPathTarget) -> anyhow::Result<PathBu
             done,
             aborted,
         } => {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(45);
             while !done.load(std::sync::atomic::Ordering::Acquire) {
                 if aborted.load(std::sync::atomic::Ordering::Acquire) {
                     anyhow::bail!("音频缓冲已取消");
@@ -1833,7 +2028,7 @@ async fn wait_for_audio_target(target: AudioPathTarget) -> anyhow::Result<PathBu
                 if Instant::now() >= deadline {
                     anyhow::bail!("等待音频缓冲超时，请稍后重试");
                 }
-                tokio::time::sleep(Duration::from_millis(80)).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
             }
             let committed = path.with_extension("audio");
             if committed.exists() {
@@ -1858,7 +2053,7 @@ pub fn lyrics_source_display(source: Option<&str>) -> &'static str {
     }
 }
 
-fn is_usable_cached_lyrics(cached: &CachedLyrics) -> bool {
+fn is_protected_cached_lyrics(cached: &CachedLyrics) -> bool {
     if cached
         .extra
         .get("manual")
@@ -1867,7 +2062,14 @@ fn is_usable_cached_lyrics(cached: &CachedLyrics) -> bool {
     {
         return true;
     }
-    if matches!(cached.source.as_deref(), Some("auto" | "bilibili-cc")) {
+    matches!(
+        cached.source.as_deref(),
+        Some("manual" | "auto" | "bilibili-cc")
+    )
+}
+
+fn is_usable_cached_lyrics(cached: &CachedLyrics) -> bool {
+    if is_protected_cached_lyrics(cached) {
         return true;
     }
     cached
@@ -1884,6 +2086,7 @@ async fn run_auto_lyrics_task(
     title: String,
     artist: String,
     ffmpeg_path: Option<PathBuf>,
+    hint: Option<LyricsHint>,
 ) -> anyhow::Result<biu_core::AutoLyricsResult> {
     let auto_client = AutoLyrics {
         bili: &services.bili,
@@ -1891,7 +2094,8 @@ async fn run_auto_lyrics_task(
         media_cache: &services.media_cache,
         ffmpeg: ffmpeg_path.as_deref(),
     };
-    let aligned = run_auto_lyrics(&auto_client, &audio_path, &title, &artist).await?;
+    let aligned =
+        run_auto_lyrics_with_hint(&auto_client, &audio_path, &title, &artist, hint).await?;
     let cached = lyrics_data_to_cached(&aligned.lyrics, 0.0, false);
     let _ = save_cached_lyrics(&services.store, &track_key, &cached, false);
     Ok(aligned)
@@ -1920,13 +2124,51 @@ fn lyrics_data_to_cached(data: &LyricsData, offset_ms: f64, manual: bool) -> Cac
     }
 }
 
+/// Tracks at or above 15 minutes (or >128 MiB estimated size) stream on demand via HTTP `Range`
+/// so multi-hour concerts and >1 GiB Hi-Res FLAC play immediately and seek in one request without
+/// downloading the entire file to disk.
+const RANGE_STREAM_DURATION_SECS: f64 = 15.0 * 60.0;
+const RANGE_STREAM_ESTIMATED_BYTES: u64 = 128 * 1024 * 1024;
+
+struct ResolvedAudio {
+    source: AudioSource,
+    prepared: Option<PreparedAudio>,
+    remote_range: Option<Arc<RemoteRangeSource>>,
+    file_path: Option<PathBuf>,
+    audio_badge: Option<String>,
+}
+
+impl ResolvedAudio {
+    fn abort(&self) {
+        if let Some(ref prep) = self.prepared {
+            prep.abort();
+        }
+        if let Some(ref remote) = self.remote_range {
+            remote.abort();
+        }
+    }
+}
+
+fn should_prefer_range_stream(duration_secs: f64, bandwidth_bps: u64) -> bool {
+    if duration_secs.is_finite() && duration_secs >= RANGE_STREAM_DURATION_SECS {
+        return true;
+    }
+    if duration_secs.is_finite() && duration_secs > 0.0 && bandwidth_bps > 0 {
+        let est_bytes = (duration_secs * (bandwidth_bps as f64 / 8.0)) as u64;
+        if est_bytes > RANGE_STREAM_ESTIMATED_BYTES {
+            return true;
+        }
+    }
+    false
+}
+
 async fn resolve_audio_source(
     services: &Services,
     track: &TrackItem,
     quality: biu_core::AudioQuality,
     report_history: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
-) -> anyhow::Result<(AudioSource, Option<PreparedAudio>, Option<PathBuf>, Option<String>)> {
+) -> anyhow::Result<ResolvedAudio> {
     let is_cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
     if is_cancelled() {
         anyhow::bail!("playback resolve cancelled");
@@ -1937,7 +2179,13 @@ async fn resolve_audio_source(
             if !p.exists() {
                 anyhow::bail!("本地文件不存在: {path}");
             }
-            Ok((AudioSource::File(p.clone()), None, Some(p), None))
+            Ok(ResolvedAudio {
+                source: AudioSource::File(p.clone()),
+                prepared: None,
+                remote_range: None,
+                file_path: Some(p),
+                audio_badge: None,
+            })
         }
         TrackSource::BiliAudio { sid } => {
             let info = services.bili.get_audio_playurl(*sid).await?;
@@ -1948,15 +2196,53 @@ async fn resolve_audio_source(
                 .streams
                 .first()
                 .and_then(|s| (s.id == 3 || s.codecs == "flac").then(|| "无损".to_string()));
+            let dur = info.duration_secs.unwrap_or(track.duration_secs);
+            let bw = info.streams.first().map(|s| s.bandwidth).unwrap_or(0);
+            if let Some(ready) = lookup_cached_ready(services, &info.urls).await {
+                return Ok(ResolvedAudio {
+                    audio_badge: badge,
+                    ..ready
+                });
+            }
+            if should_prefer_range_stream(dur, bw)
+                && let Ok(remote) = probe_range_stream(services, &info.urls, &cancel).await
+            {
+                return Ok(ResolvedAudio {
+                    source: AudioSource::RemoteRange(remote.clone()),
+                    prepared: None,
+                    remote_range: Some(remote),
+                    file_path: None,
+                    audio_badge: badge,
+                });
+            }
             let mut last_err = None;
             for url in &info.urls {
                 if is_cancelled() {
                     anyhow::bail!("playback resolve cancelled");
                 }
                 match prepare_stream_from_url(services, url, &cancel).await {
-                    Ok((src, prep, path)) => return Ok((src, prep, path, badge)),
+                    Ok((src, prep, path)) => {
+                        return Ok(ResolvedAudio {
+                            source: src,
+                            prepared: prep,
+                            remote_range: None,
+                            file_path: path,
+                            audio_badge: badge,
+                        });
+                    }
                     Err(e) => {
                         if biu_core::media_cache::is_oversized_error(&e) {
+                            if let Ok(remote) =
+                                probe_range_stream(services, &info.urls, &cancel).await
+                            {
+                                return Ok(ResolvedAudio {
+                                    source: AudioSource::RemoteRange(remote.clone()),
+                                    prepared: None,
+                                    remote_range: Some(remote),
+                                    file_path: None,
+                                    audio_badge: badge,
+                                });
+                            }
                             return Err(e);
                         }
                         last_err = Some(e);
@@ -1966,13 +2252,12 @@ async fn resolve_audio_source(
             Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到音频直链")))
         }
         TrackSource::BiliVideo { bvid, aid, cid, .. } => {
-            let (resolved_aid, resolved_cid) = if *cid > 0 {
-                (*aid, *cid)
+            let (resolved_aid, resolved_cid, view_dur) = if *cid > 0 {
+                (*aid, *cid, track.duration_secs)
             } else {
                 let view = services.bili.get_video_view(bvid).await?;
-                let first_cid = view
-                    .pages
-                    .first()
+                let first_page = view.pages.first();
+                let first_cid = first_page
                     .map(|p| p.cid)
                     .or(match view.track.source {
                         TrackSource::BiliVideo { cid, .. } => Some(cid),
@@ -1983,7 +2268,11 @@ async fn resolve_audio_source(
                     TrackSource::BiliVideo { aid, .. } => aid,
                     _ => *aid,
                 };
-                (resolved_aid, first_cid)
+                let dur = first_page
+                    .map(|p| p.duration)
+                    .filter(|d| *d > 0.0)
+                    .unwrap_or(view.track.duration_secs);
+                (resolved_aid, first_cid, dur)
             };
             if is_cancelled() {
                 anyhow::bail!("playback resolve cancelled");
@@ -1998,6 +2287,10 @@ async fn resolve_audio_source(
                 });
             }
             let info = services.bili.get_playurl(bvid, resolved_cid, quality).await?;
+            let duration_secs = info
+                .duration_secs
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(view_dur);
             let mut last_err = None;
             let mut tried = std::collections::HashSet::new();
             for stream in &info.streams {
@@ -2009,6 +2302,36 @@ async fn resolve_audio_source(
                     30250 => Some("杜比".to_string()),
                     _ => None,
                 };
+                // 1. Always use an already-cached complete disk file if available (zero network).
+                if let Some(ready) = lookup_cached_ready(services, &stream.urls).await {
+                    return Ok(ResolvedAudio {
+                        audio_badge: badge,
+                        ..ready
+                    });
+                }
+                // 2. For long/large tracks (e.g. 2-hour concerts or >1 GiB Hi-Res FLAC), stream
+                //    on demand via HTTP Range so playback starts in ~100 ms and seeking to any
+                //    timestamp takes a single Range request.
+                if should_prefer_range_stream(duration_secs, stream.bandwidth) {
+                    match probe_range_stream(services, &stream.urls, &cancel).await {
+                        Ok(remote) => {
+                            return Ok(ResolvedAudio {
+                                source: AudioSource::RemoteRange(remote.clone()),
+                                prepared: None,
+                                remote_range: Some(remote),
+                                file_path: None,
+                                audio_badge: badge,
+                            });
+                        }
+                        Err(e) => {
+                            if is_cancelled() {
+                                return Err(e);
+                            }
+                            last_err = Some(e);
+                        }
+                    }
+                }
+                // 3. Regular tracks (or fallback if CDN rejected Range): progressive MediaCache.
                 for url in &stream.urls {
                     if is_cancelled() {
                         anyhow::bail!("playback resolve cancelled");
@@ -2017,13 +2340,33 @@ async fn resolve_audio_source(
                         continue;
                     }
                     match prepare_stream_from_url(services, url, &cancel).await {
-                        Ok((src, prep, path)) => return Ok((src, prep, path, badge)),
+                        Ok((src, prep, path)) => {
+                            return Ok(ResolvedAudio {
+                                source: src,
+                                prepared: prep,
+                                remote_range: None,
+                                file_path: path,
+                                audio_badge: badge,
+                            });
+                        }
                         Err(e) => {
                             let oversized = biu_core::media_cache::is_oversized_error(&e);
                             last_err = Some(e);
                             if oversized {
-                                // All backup URLs of this stream point to the same oversized file
-                                // (e.g. a 2-hour Hi-Res FLAC > 1 GiB); fall back to the next stream immediately.
+                                // Even if duration metadata was missing, fall back to HTTP Range
+                                // for this oversized stream before downgrading quality.
+                                if !should_prefer_range_stream(duration_secs, stream.bandwidth)
+                                    && let Ok(remote) =
+                                        probe_range_stream(services, &stream.urls, &cancel).await
+                                {
+                                    return Ok(ResolvedAudio {
+                                        source: AudioSource::RemoteRange(remote.clone()),
+                                        prepared: None,
+                                        remote_range: Some(remote),
+                                        file_path: None,
+                                        audio_badge: badge,
+                                    });
+                                }
                                 for skipped in &stream.urls {
                                     tried.insert(skipped.as_str().to_string());
                                 }
@@ -2041,13 +2384,56 @@ async fn resolve_audio_source(
                     continue;
                 }
                 match prepare_stream_from_url(services, url, &cancel).await {
-                    Ok((src, prep, path)) => return Ok((src, prep, path, None)),
+                    Ok((src, prep, path)) => {
+                        return Ok(ResolvedAudio {
+                            source: src,
+                            prepared: prep,
+                            remote_range: None,
+                            file_path: path,
+                            audio_badge: None,
+                        });
+                    }
                     Err(e) => last_err = Some(e),
                 }
             }
             Err(last_err.unwrap_or_else(|| anyhow::anyhow!("未获取到可用音频流")))
         }
     }
+}
+
+async fn lookup_cached_ready(services: &Services, urls: &[url::Url]) -> Option<ResolvedAudio> {
+    let first = urls.first()?;
+    if !services.bili.is_media_url_allowed(first) {
+        return None;
+    }
+    let prepared = services.media_cache.lookup_ready(first).await?;
+    if let PreparedAudio::Ready { ref path, .. } = prepared {
+        let p = path.clone();
+        return Some(ResolvedAudio {
+            source: AudioSource::File(p.clone()),
+            prepared: Some(prepared),
+            remote_range: None,
+            file_path: Some(p),
+            audio_badge: None,
+        });
+    }
+    None
+}
+
+async fn probe_range_stream(
+    services: &Services,
+    urls: &[url::Url],
+    cancel: &Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Arc<RemoteRangeSource>> {
+    let bili = services.bili.clone();
+    RemoteRangeSource::probe(
+        urls.to_vec(),
+        services.bili.media_client(),
+        services.rt.handle().clone(),
+        move |u| bili.is_media_url_allowed(u),
+        Some(cancel.clone()),
+    )
+    .await
 }
 
 async fn prepare_stream_from_url(

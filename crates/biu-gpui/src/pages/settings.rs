@@ -436,6 +436,14 @@ impl PagesHost {
         let lyrics_open = state.windows.desktop_lyrics.is_some();
         let st_dl_toggle = entity.clone();
         let lyrics = group("歌词与桌面歌词", p)
+            .child(toggle(
+                entity,
+                "自动声纹对齐",
+                "无歌词、疑似现场/翻唱或时长偏差较大时，音频就绪后自动通过声纹对齐时间轴（需 FFmpeg）",
+                s.auto_voiceprint_align,
+                p,
+                |s, v| s.auto_voiceprint_align = v,
+            ))
             .child(
                 setting_row("桌面歌词窗口", "独立置顶的透明悬浮歌词窗口", p).child(
                     Switch::new("settings-desktop-lyrics-open")
