@@ -10,6 +10,7 @@ pub mod media_cache;
 pub mod models;
 pub mod range_stream;
 pub mod store;
+pub mod store_writer;
 pub mod updater;
 
 pub use models::*;

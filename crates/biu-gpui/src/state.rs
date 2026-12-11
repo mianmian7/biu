@@ -16,6 +16,7 @@ use biu_core::lyrics::{
 use biu_core::media_cache::{MediaCache, PreparedAudio, is_oversized_error};
 use biu_core::range_stream::{RangeUrlRefresh, RemoteRangeSource};
 use biu_core::store::Store;
+use biu_core::store_writer::StoreWriter;
 use biu_core::updater::{
     UpdateChannel, UpdateCheckResult, UpdateInfo, UpdaterClient, install_and_relaunch,
 };
@@ -235,6 +236,8 @@ fn commit_lyrics_if_active(
 pub struct Services {
     pub rt: tokio::runtime::Runtime,
     pub store: Store,
+    /// All store writes issued from the UI thread go through this background writer.
+    pub store_writer: StoreWriter,
     pub bili: Arc<BiliClient>,
     pub media_cache: Arc<MediaCache>,
     pub image_cache: Arc<ImageCache>,
@@ -256,6 +259,34 @@ impl Services {
 
         let store = Store::open()?;
         let data_dir = store.directory().to_path_buf();
+        let store_writer = StoreWriter::spawn(store.clone());
+        // One-time copy of the legacy monolithic lyrics-cache.json into per-key files, then
+        // bound the cache. It can take seconds for thousands of entries (one fsync each), so
+        // it runs on its own thread rather than holding up the store writer; lookups fall
+        // back to the legacy file until it finishes, and an interrupted run resumes next
+        // launch. It only creates keys that have no per-key file, under the cache lock.
+        {
+            let store = store.clone();
+            let _ = std::thread::Builder::new()
+                .name("biu-lyrics-migrate".into())
+                .spawn(move || {
+                    use biu_core::lyrics::cache;
+                    match cache::migrate_legacy(&store) {
+                        Ok(report) if !report.up_to_date => {
+                            log::info!("lyrics cache migration: {report:?}")
+                        }
+                        Ok(_) => {}
+                        Err(err) => log::warn!("lyrics cache migration failed: {err:#}"),
+                    }
+                    match cache::prune(&store, cache::DEFAULT_MAX_ENTRIES) {
+                        Ok(0) => {}
+                        Ok(n) => {
+                            log::info!("lyrics cache: evicted {n} least-recently-used entries")
+                        }
+                        Err(err) => log::warn!("lyrics cache prune failed: {err:#}"),
+                    }
+                });
+        }
         let cache_root = dirs::cache_dir()
             .unwrap_or_else(|| data_dir.clone())
             .join("com.biu.wood3n");
@@ -288,6 +319,7 @@ impl Services {
         Ok(Self {
             rt,
             store,
+            store_writer,
             bili,
             media_cache,
             image_cache,
@@ -604,7 +636,10 @@ impl AppState {
         let prev_ffmpeg = self.settings.ffmpeg_path.clone();
         let prev_auto_align = self.settings.auto_voiceprint_align;
         f(&mut self.settings);
-        let _ = self.services.store.save_app_settings(&self.settings);
+        let _ = self.services.store_writer.merge(
+            "app-settings",
+            serde_json::json!({ "appSettings": &self.settings }),
+        );
         if self.settings.proxy_settings != prev_proxy {
             let _ = self
                 .services
@@ -631,7 +666,7 @@ impl AppState {
         self.search_history.retain(|s| s != &term);
         self.search_history.insert(0, term);
         self.search_history.truncate(20);
-        let _ = self.services.store.write(
+        let _ = self.services.store_writer.merge(
             "search-history",
             serde_json::json!({ "items": self.search_history }),
         );
@@ -641,7 +676,7 @@ impl AppState {
         let before = self.search_history.len();
         self.search_history.retain(|s| s != term);
         if self.search_history.len() != before {
-            let _ = self.services.store.write(
+            let _ = self.services.store_writer.merge(
                 "search-history",
                 serde_json::json!({ "items": self.search_history }),
             );
@@ -653,8 +688,8 @@ impl AppState {
         self.search_history.clear();
         let _ = self
             .services
-            .store
-            .write("search-history", serde_json::json!({ "items": [] }));
+            .store_writer
+            .merge("search-history", serde_json::json!({ "items": [] }));
         self.notify_ui(cx);
     }
 
@@ -665,7 +700,22 @@ impl AppState {
             "nextId": self.queue.next_id(),
             "mode": self.queue.mode(),
         });
-        let _ = self.services.store.write("play-queue", val);
+        // Coalesced on the writer thread: rapid next/prev produce one write of the final
+        // snapshot and never block a frame.
+        let _ = self.services.store_writer.merge("play-queue", val);
+    }
+
+    /// Persist a lyrics cache entry off the UI thread (ordered per key).
+    fn queue_lyrics_save(&self, key: &str, cached: CachedLyrics, manual: bool) {
+        if key.is_empty() {
+            return;
+        }
+        let key = key.to_owned();
+        self.services
+            .store_writer
+            .submit(lyrics_write_target(&key), move |store| {
+                save_cached_lyrics(store, &key, &cached, manual)
+            });
     }
 
     pub fn refresh_user_and_folders(&mut self, cx: &mut Context<Self>) {
@@ -1158,7 +1208,7 @@ impl AppState {
             let (primary_key, _) = lyrics_cache_keys(track);
             let cached =
                 lyrics_data_to_cached(&self.lyrics, self.lyrics_offset_secs * 1000.0, true);
-            let _ = save_cached_lyrics(&self.services.store, &primary_key, &cached, true);
+            self.queue_lyrics_save(&primary_key, cached, true);
         }
         self.show_toast(
             format!("歌词偏移 {:+.1}s（已保存）", self.lyrics_offset_secs),
@@ -1581,6 +1631,10 @@ impl AppState {
             async move {
                 if !force_rematch {
                     for key in std::iter::once(primary_key.as_str()).chain(legacy_key.as_deref()) {
+                        // Read-your-writes: wait only for a queued save of this key.
+                        services
+                            .store_writer
+                            .flush_target(&lyrics_write_target(key));
                         if let Ok(Some(cached)) = load_cached_lyrics(&services.store, key)
                             && is_usable_cached_lyrics(&cached)
                         {
@@ -1661,12 +1715,7 @@ impl AppState {
                         let found = !data.lines.is_empty();
                         if fresh && found {
                             let cached = lyrics_data_to_cached(&data, 0.0, false);
-                            let _ = save_cached_lyrics(
-                                &state.services.store,
-                                &primary_key,
-                                &cached,
-                                force_rematch,
-                            );
+                            state.queue_lyrics_save(&primary_key, cached, force_rematch);
                         }
                         let source_label = lyrics_source_display(data.source.as_deref());
                         state.lyrics = data;
@@ -1764,8 +1813,7 @@ impl AppState {
                 match res {
                     Ok(Ok(Some(data))) => {
                         let cached = lyrics_data_to_cached(&data, 0.0, true);
-                        let _ =
-                            save_cached_lyrics(&state.services.store, &primary_key, &cached, true);
+                        state.queue_lyrics_save(&primary_key, cached, true);
                         state.lyrics = data;
                         state.lyrics_offset_secs = 0.0;
                         state.maybe_enrich_romaji_async(
@@ -1828,8 +1876,7 @@ impl AppState {
                 match res {
                     Ok(Ok(data)) => {
                         let cached = lyrics_data_to_cached(&data, 0.0, true);
-                        let _ =
-                            save_cached_lyrics(&state.services.store, &primary_key, &cached, true);
+                        state.queue_lyrics_save(&primary_key, cached, true);
                         state.lyrics = data;
                         state.lyrics_offset_secs = 0.0;
                         state.maybe_enrich_romaji_async(
@@ -1976,8 +2023,7 @@ impl AppState {
                 match res {
                     Ok(Ok(aligned)) if manual || aligned.reference.is_some() => {
                         let cached = lyrics_data_to_cached(&aligned.lyrics, 0.0, false);
-                        let _ =
-                            save_cached_lyrics(&state.services.store, &primary_key, &cached, false);
+                        state.queue_lyrics_save(&primary_key, cached, false);
                         state.lyrics_loading = false;
                         state.lyrics = aligned.lyrics;
                         state.lyrics_offset_secs = 0.0;
@@ -2047,12 +2093,7 @@ impl AppState {
                                 state.lyrics_offset_secs * 1000.0,
                                 manual_cache,
                             );
-                            let _ = save_cached_lyrics(
-                                &state.services.store,
-                                &cache_key,
-                                &cached,
-                                manual_cache,
-                            );
+                            state.queue_lyrics_save(&cache_key, cached, manual_cache);
                         }
                         state.notify_playback(cx);
                     });
@@ -2279,6 +2320,10 @@ fn lyrics_alignment_title(track: &TrackItem) -> String {
         _ => None,
     };
     effective_search_title(&track.title, part_title)
+}
+
+fn lyrics_write_target(key: &str) -> String {
+    format!("lyrics:{key}")
 }
 
 fn lyrics_cache_keys(track: &TrackItem) -> (String, Option<String>) {

@@ -3,10 +3,11 @@ use crate::store::Store;
 use crate::{LyricLine, LyricWord, LyricsCandidate, LyricsData, LyricsProvider};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::time::Duration;
 use url::Url;
 
+pub mod cache;
 pub mod matcher;
 mod romaji;
 pub use romaji::{
@@ -659,16 +660,17 @@ pub fn shift_lyrics(lyrics: &mut LyricsData, offset_secs: f64) {
     }
 }
 
+/// Cached lyrics for `key` (per-key file, falling back to the legacy monolithic file
+/// until it is migrated). O(entry), safe to call from any thread.
 pub fn load_cached_lyrics(store: &Store, key: &str) -> Result<Option<CachedLyrics>> {
-    let value = store.read("lyrics-cache")?;
-    value
-        .get(key)
-        .filter(|entry| !entry.is_null())
-        .map(|entry| serde_json::from_value(entry.clone()))
+    cache::load(store, key)?
+        .map(serde_json::from_value)
         .transpose()
         .map_err(Into::into)
 }
 
+/// Write one cache entry (see [`cache::save`] for the manual-edit rules). Blocking disk
+/// I/O with fsync: call it from a background thread or through `StoreWriter`.
 pub fn save_cached_lyrics(
     store: &Store,
     key: &str,
@@ -678,12 +680,13 @@ pub fn save_cached_lyrics(
     if key.is_empty() {
         bail!("lyrics cache key is empty");
     }
-    store.merge("lyrics-cache", json!({ (key): lyrics }), manual)
+    cache::save(store, key, serde_json::to_value(lyrics)?, manual)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn parses_lrc_tags_offset_and_companions() {

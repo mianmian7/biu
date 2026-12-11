@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -62,7 +62,7 @@ pub fn default_store_value(name: &str) -> Value {
     }
 }
 
-fn is_manual_lyrics_entry(entry: &Value) -> bool {
+pub(crate) fn is_manual_lyrics_entry(entry: &Value) -> bool {
     let Some(obj) = entry.as_object() else {
         return false;
     };
@@ -70,7 +70,7 @@ fn is_manual_lyrics_entry(entry: &Value) -> bool {
         || obj.get("manual").and_then(Value::as_bool) == Some(true)
 }
 
-fn preserve_manual_lyrics(previous: &Value, incoming: &Value) -> Value {
+pub(crate) fn preserve_manual_lyrics(previous: &Value, incoming: &Value) -> Value {
     let Some(inc_obj) = incoming.as_object() else {
         return incoming.clone();
     };
@@ -238,7 +238,28 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     })
 }
 
-pub(crate) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+/// Capacity of the buffer between serializers and the temp file. serde_json emits one
+/// `write` per token, so an unbuffered `File` costs ~S/24 syscalls per save (349k for an
+/// 8.4 MB store); 64 KiB batches that into ~S/64Ki.
+const WRITE_BUFFER_BYTES: usize = 64 * 1024;
+
+/// Crash-safe replace: write a buffered temp file next to `path`, fsync it, rename it over
+/// `path`, then fsync the directory. Readers only ever observe the old or the new file.
+pub(crate) fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
+    atomic_write_with(path, true, write)
+}
+
+/// [`atomic_write`] with optional fsyncs. `durable = false` still gives readers an
+/// all-or-nothing file via rename, but a power loss may leave the old file or an empty one;
+/// use it only for data that can be rebuilt (caches, migrated copies with a source of truth).
+pub(crate) fn atomic_write_with(
+    path: &Path,
+    durable: bool,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -252,14 +273,20 @@ pub(crate) fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> Result<
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp)?;
+    let file = options.open(&temp)?;
     let result = (|| {
-        write(&mut file)?;
-        file.sync_all()?;
+        let mut writer = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
+        write(&mut writer)?;
+        let file = writer.into_inner().map_err(|err| err.into_error())?;
+        if durable {
+            file.sync_all()?;
+        }
         drop(file);
         fs::rename(&temp, path)?;
         #[cfg(unix)]
-        File::open(parent)?.sync_all()?;
+        if durable {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -381,6 +408,58 @@ mod tests {
             false,
         )?;
         assert_eq!(store.read("lyrics-cache")?["BV:3"]["lyrics"], "flag-manual");
+        Ok(())
+    }
+    #[test]
+    fn atomic_write_is_buffered_complete_and_leaves_no_temp_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path());
+        // A large store crosses the 64 KiB buffer many times; the result must be one
+        // complete, parseable file identical to the in-memory value.
+        let mut queue = Map::new();
+        let items: Vec<Value> = (0..5_000)
+            .map(|i| json!({ "id": format!("BV{i:08}"), "title": "标题".repeat(i % 7), "page": i }))
+            .collect();
+        queue.insert("items".into(), Value::Array(items));
+        queue.insert("currentIndex".into(), json!(4_321));
+        store.write("play-queue", Value::Object(queue.clone()))?;
+        let bytes = fs::read(dir.path().join("play-queue.json"))?;
+        assert!(bytes.len() > 4 * WRITE_BUFFER_BYTES);
+        assert!(bytes.ends_with(b"}\n"));
+        let disk: Map<String, Value> = serde_json::from_slice(&bytes)?;
+        assert_eq!(disk, queue);
+        // Pretty format is kept for compatibility with the Tauri app and hand edits.
+        assert!(bytes.starts_with(b"{\n  \""));
+        let leftovers: Vec<_> = fs::read_dir(dir.path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_atomic_write_keeps_old_file_and_removes_temp() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("search-history.json");
+        fs::write(&path, b"{\"items\":[\"old\"]}")?;
+        let err = atomic_write(&path, |file| {
+            file.write_all(&vec![b'x'; 3 * WRITE_BUFFER_BYTES])?;
+            anyhow::bail!("serializer failed midway")
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read(&path)?, b"{\"items\":[\"old\"]}");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1, "temp file cleaned up");
+        Ok(())
+    }
+
+    #[test]
+    fn non_durable_atomic_write_still_replaces_whole_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("nested").join("x.json");
+        atomic_write_with(&path, false, |file| Ok(file.write_all(b"one")?))?;
+        atomic_write_with(&path, false, |file| Ok(file.write_all(b"two")?))?;
+        assert_eq!(fs::read(&path)?, b"two");
         Ok(())
     }
 }

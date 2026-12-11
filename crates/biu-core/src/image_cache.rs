@@ -1,6 +1,6 @@
 use crate::bili::{BILI_REFERER, USER_AGENT, allowlist_redirect_policy};
 use crate::media_cache::{cache_files, remove_if_present};
-use crate::store::atomic_write;
+use crate::store::atomic_write_with;
 use anyhow::{Context, Result, ensure};
 use futures::StreamExt;
 use image::{ImageReader, RgbaImage, imageops::FilterType};
@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
@@ -124,6 +125,12 @@ pub struct ImageCache {
     memory: Mutex<ImageLru>,
     disk: AsyncMutex<()>,
     fills: Semaphore,
+    max_disk_bytes: u64,
+    /// Upper estimate of bytes on disk: established by one directory scan, then bumped per
+    /// insert. Only when it crosses the cap do we rescan and evict (to 90% of the cap), so a
+    /// thumbnail miss costs O(1) instead of readdir + stat + sort over every cached file.
+    disk_estimate: Mutex<Option<u64>>,
+    disk_scans: AtomicUsize,
 }
 
 impl ImageCache {
@@ -146,6 +153,9 @@ impl ImageCache {
             }),
             disk: AsyncMutex::new(()),
             fills: Semaphore::new(6),
+            max_disk_bytes: MAX_DISK_BYTES,
+            disk_estimate: Mutex::new(None),
+            disk_scans: AtomicUsize::new(0),
         })
     }
 
@@ -238,25 +248,52 @@ impl ImageCache {
 
     async fn write_disk(&self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
         let protected = path.clone();
+        let written = bytes.len() as u64;
+        // A cache entry can be refetched, so skip the two fsyncs: rename still guarantees
+        // readers see a whole file, and a torn file after power loss fails to decode and
+        // is fetched again.
         tokio::task::spawn_blocking(move || {
-            atomic_write(&path, |file| {
+            atomic_write_with(&path, false, |file| {
                 use std::io::Write;
                 file.write_all(&bytes)?;
                 Ok(())
             })
         })
         .await??;
+        let over_cap = {
+            let mut estimate = self.disk_estimate.lock().unwrap();
+            match estimate.as_mut() {
+                Some(total) => {
+                    *total += written;
+                    *total > self.max_disk_bytes
+                }
+                None => true,
+            }
+        };
+        if over_cap {
+            self.evict_disk(&protected).await?;
+        }
+        Ok(())
+    }
+
+    /// Rescan the directory and evict least-recently-used files down to 90% of the cap.
+    async fn evict_disk(&self, protected: &Path) -> Result<()> {
+        self.disk_scans.fetch_add(1, Ordering::Relaxed);
         let mut entries = cache_files(&self.directory, &["source"]).await?;
         entries.sort_by_key(|entry| entry.modified);
         let mut total: u64 = entries.iter().map(|entry| entry.size).sum();
-        for entry in entries {
-            if total <= MAX_DISK_BYTES {
-                break;
-            }
-            if entry.path != protected && remove_if_present(&entry.path).await.is_ok() {
-                total -= entry.size;
+        if total > self.max_disk_bytes {
+            let low_water = self.max_disk_bytes / 10 * 9;
+            for entry in entries {
+                if total <= low_water {
+                    break;
+                }
+                if entry.path != protected && remove_if_present(&entry.path).await.is_ok() {
+                    total -= entry.size;
+                }
             }
         }
+        *self.disk_estimate.lock().unwrap() = Some(total);
         Ok(())
     }
 }
@@ -449,5 +486,38 @@ mod tests {
             lru.insert(i.to_string(), small.clone());
         }
         assert_eq!(lru.entries.len(), MAX_MEMORY_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn disk_eviction_is_amortized_and_keeps_the_cache_bounded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cache = ImageCache::new(dir.path())?;
+        cache.max_disk_bytes = 20_000;
+        let base = SystemTime::now() - Duration::from_secs(1_000);
+        let mut last = PathBuf::new();
+        for i in 0..200u64 {
+            let key = format!("{:x}", Sha256::digest(i.to_le_bytes()));
+            let path = dir.path().join(format!("{key}.source"));
+            cache.write_disk(path.clone(), vec![0u8; 1_000]).await?;
+            // Strictly increasing mtimes so LRU order is deterministic.
+            std::fs::File::options()
+                .append(true)
+                .open(&path)?
+                .set_modified(base + Duration::from_secs(i))?;
+            let on_disk: u64 = cache_files(dir.path(), &["source"])
+                .await?
+                .iter()
+                .map(|entry| entry.size)
+                .sum();
+            assert!(on_disk <= 21_000, "insert {i}: {on_disk} bytes on disk");
+            last = path;
+        }
+        assert!(last.exists(), "the newest entry is never evicted");
+        let scans = cache.disk_scans.load(Ordering::Relaxed);
+        // Old code scanned on every insert (200); now: first insert + once per ~2 KB of
+        // headroom (10% of the cap).
+        assert!(scans <= 200 / 2 + 1, "{scans} scans for 200 inserts");
+        assert!(scans < 200);
+        Ok(())
     }
 }

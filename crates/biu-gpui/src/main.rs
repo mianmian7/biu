@@ -70,6 +70,19 @@ fn main() {
         // Closing the main window hides to tray; only an explicit quit ends the app.
         cx.set_quit_mode(QuitMode::Explicit);
 
+        // Store writes run on a background thread; drain them before the process exits.
+        let quit_services = services.clone();
+        cx.on_app_quit(move |_| {
+            if !quit_services
+                .store_writer
+                .flush_timeout(std::time::Duration::from_secs(5))
+            {
+                log::warn!("store writer did not drain within 5s at quit");
+            }
+            async {}
+        })
+        .detach();
+
         let state = cx.new(|cx| AppState::new(services.clone(), cx));
         cx.set_global(GlobalAppState(state.clone()));
         state.update(cx, |s, cx| {
