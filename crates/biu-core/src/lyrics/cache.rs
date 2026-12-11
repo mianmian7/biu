@@ -17,7 +17,7 @@ use crate::store::{Store, atomic_write, atomic_write_with, is_manual_lyrics_entr
 use crate::store::{mark_manual_edits, preserve_manual_lyrics};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, ErrorKind};
@@ -160,11 +160,33 @@ fn load_unlocked(store: &Store, key: &str) -> Result<Option<(Value, bool)>> {
         return Ok(None);
     }
     // Not migrated yet: the old O(S) lookup keeps legacy entries visible.
-    let legacy = store.read("lyrics-cache")?;
+    let mut legacy = read_legacy(store)?;
     Ok(legacy
-        .get(key)
+        .remove(key)
         .filter(|entry| !entry.is_null())
-        .map(|entry| (entry.clone(), false)))
+        .map(|entry| (entry, false)))
+}
+
+/// The legacy monolithic map. A file that is not a JSON object (e.g. the old app crashed
+/// mid-write) reads as empty, so it cannot block saves or migration; it is never modified,
+/// and if the old app rewrites it the changed fingerprint triggers another migration.
+fn read_legacy(store: &Store) -> Result<Map<String, Value>> {
+    let path = legacy_path(store);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Map::new()),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    match serde_json::from_slice::<Map<String, Value>>(&bytes) {
+        Ok(map) => Ok(map),
+        Err(err) => {
+            log::warn!(
+                "legacy lyrics cache {} is unreadable: {err}",
+                path.display()
+            );
+            Ok(Map::new())
+        }
+    }
 }
 
 /// Raw cached entry for `key`, or `None`. Marks the entry as recently used.
@@ -232,11 +254,11 @@ pub fn migrate_legacy(store: &Store) -> Result<MigrationReport> {
     let dir = cache_dir(store);
     fs::create_dir_all(&dir)?;
     remove_stale_temp_files(&dir);
-    let value = store.read("lyrics-cache")?;
-    let entries = value.as_object().map(|map| map.len()).unwrap_or_default();
+    let legacy_entries = read_legacy(store)?;
+    let entries = legacy_entries.len();
     let mut report = MigrationReport::default();
     let mut written = Vec::new();
-    for (key, entry) in value.as_object().into_iter().flatten() {
+    for (key, entry) in &legacy_entries {
         if key.is_empty() || entry.is_null() {
             continue;
         }
@@ -305,10 +327,15 @@ pub fn prune(store: &Store, max_entries: usize) -> Result<usize> {
     if !legacy_migrated(store) {
         return Ok(0);
     }
-    let dir = cache_dir(store);
-    let read_dir = match fs::read_dir(&dir) {
+    let files = scan_entries(&cache_dir(store))?;
+    evict(files, max_entries)
+}
+
+/// Entry files with their mtimes, oldest first.
+fn scan_entries(dir: &Path) -> Result<Vec<(SystemTime, PathBuf)>> {
+    let read_dir = match fs::read_dir(dir) {
         Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err.into()),
     };
     let mut files = Vec::new();
@@ -323,18 +350,36 @@ pub fn prune(store: &Store, max_entries: usize) -> Result<usize> {
             files.push((meta.modified().unwrap_or(UNIX_EPOCH), path));
         }
     }
+    files.sort_by_key(|(modified, _)| *modified);
+    Ok(files)
+}
+
+/// Remove the oldest of `files` (a [`scan_entries`] snapshot) down to 90% of `max_entries`.
+/// Each candidate is re-checked under the lock, so an entry saved or read after the scan
+/// (newer mtime) or turned manual is kept.
+fn evict(files: Vec<(SystemTime, PathBuf)>, max_entries: usize) -> Result<usize> {
     if files.len() <= max_entries {
         return Ok(0);
     }
     let target = max_entries * 9 / 10;
     let mut remaining = files.len();
-    files.sort_by_key(|(modified, _)| *modified);
     let mut removed = 0;
-    for (_, path) in files {
+    for (scanned, path) in files {
         if remaining <= target {
             break;
         }
         let _guard = lock();
+        let current = match fs::metadata(&path) {
+            Ok(meta) => meta.modified().unwrap_or(UNIX_EPOCH),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                remaining -= 1;
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if current > scanned {
+            continue;
+        }
         let manual = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<EntryFile>(&bytes).ok())
@@ -483,6 +528,32 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_entries_used_after_its_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path());
+        let cache = cache_dir(&store);
+        let base = SystemTime::now() - std::time::Duration::from_secs(10_000);
+        for i in 0..4u64 {
+            let key = format!("BV:{i}");
+            write_entry(&entry_path(&cache, &key), &key, &entry("x", "auto"), false)?;
+            File::options()
+                .append(true)
+                .open(entry_path(&cache, &key))?
+                .set_modified(base + std::time::Duration::from_secs(i))?;
+        }
+        let snapshot = scan_entries(&cache)?;
+        // Between the scan and the eviction: BV:0 is played again, BV:1 is re-saved.
+        assert!(load(&store, "BV:0")?.is_some());
+        save(&store, "BV:1", entry("fresh", "auto"), false)?;
+        assert_eq!(evict(snapshot, 2)?, 2); // 4 → target 1, stale BV:2 and BV:3 go
+        assert_eq!(load(&store, "BV:0")?.unwrap()["lyrics"], "x");
+        assert_eq!(load(&store, "BV:1")?.unwrap()["lyrics"], "fresh");
+        assert!(load(&store, "BV:2")?.is_none());
+        assert!(load(&store, "BV:3")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn prune_waits_for_migration() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::new(dir.path());
@@ -520,6 +591,34 @@ mod tests {
         migrate_legacy(&store)?;
         assert!(!stale.exists());
         assert!(fresh.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_legacy_file_does_not_block_saves_migration_or_pruning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(dir.path());
+        // e.g. the old app crashed mid-write of its monolithic file.
+        let corrupt = b"{\"BV:a\":{\"lyrics\":\"l\",\"sour";
+        fs::write(legacy_path(&store), corrupt)?;
+        assert!(load(&store, "BV:a")?.is_none());
+        save(&store, "BV:b", entry("fresh", "auto"), false)?;
+        assert_eq!(load(&store, "BV:b")?.unwrap()["lyrics"], "fresh");
+        // Nothing salvageable: migration records the file so prune can bound the cache,
+        // and the legacy bytes stay untouched for the old app.
+        let report = migrate_legacy(&store)?;
+        assert_eq!(report.copied, 0);
+        assert!(legacy_migrated(&store));
+        save(&store, "BV:c", entry("x", "auto"), false)?;
+        assert_eq!(prune(&store, 1)?, 2); // BV:b, BV:c → 0 (90% of 1)
+        assert_eq!(fs::read(legacy_path(&store))?, corrupt);
+        // If the old app later repairs the file, its keys are picked up.
+        fs::write(
+            legacy_path(&store),
+            r#"{"BV:a":{"lyrics":"repaired","source":"auto"}}"#,
+        )?;
+        assert_eq!(migrate_legacy(&store)?.copied, 1);
+        assert_eq!(load(&store, "BV:a")?.unwrap()["lyrics"], "repaired");
         Ok(())
     }
 
