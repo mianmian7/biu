@@ -274,9 +274,13 @@ pub fn migrate_legacy(store: &Store) -> Result<MigrationReport> {
         report.copied += 1;
     }
     for path in &written {
-        if let Ok(file) = File::open(path) {
-            file.sync_all()?;
-        }
+        // Windows requires write access for FlushFileBuffers. Never mark a
+        // migration complete if reopening or syncing an entry failed.
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.sync_all())
+            .with_context(|| format!("sync migrated lyrics cache {}", path.display()))?;
     }
     #[cfg(unix)]
     File::open(&dir)?.sync_all()?;
